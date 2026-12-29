@@ -745,34 +745,92 @@ document.getElementById('stats').textContent =
 // visual-upgrade workflow. Original geometry kept for "Flat".
 // ============================================================
 function mulberry(seed) { let a = seed >>> 0; return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
-function tag(geo, kind) { geo.deleteAttribute('uv'); const n = geo.attributes.position.count; const k = new Float32Array(n).fill(kind); geo.setAttribute('kind', new THREE.BufferAttribute(k, 1)); return geo; }
+function tag(geo, kind) { if (!geo.attributes.uv) { const n0 = geo.attributes.position.count; geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(n0 * 2), 2)); } const n = geo.attributes.position.count; const k = new Float32Array(n).fill(kind); geo.setAttribute('kind', new THREE.BufferAttribute(k, 1)); return geo; }
 const V3 = (x, y, z) => new THREE.Vector3(x, y, z);
 
+// Seeded value-noise for bark displacement
+function vnoise(x, y, z) {
+  const h = (i, j, k) => { let n = Math.sin(i * 127.1 + j * 311.7 + k * 74.7) * 43758.5453; return n - Math.floor(n); };
+  const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z);
+  const xf = x - xi, yf = y - yi, zf = z - zi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf), w = zf * zf * (3 - 2 * zf);
+  let res = 0;
+  for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++) for (let k = 0; k < 2; k++)
+    res += h(xi + i, yi + j, zi + k) * (i ? u : 1 - u) * (j ? v : 1 - v) * (k ? w : 1 - w);
+  return res;
+}
+// Branch as a Catmull-Rom spline tube: organic bend, taper, flared base
+// (seamless junction), noise-displaced bark ridges/roots, continuous UVs.
+let branchSeed = 0;
 function branchSeg(parts, a, b, r0, r1, color) {
-  const dir = b.clone().sub(a); const len = dir.length();
-  const g = new THREE.CylinderGeometry(r1, r0, len, 5, 1, true);
-  g.translate(0, len / 2, 0);
-  g.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(V3(0, 1, 0), dir.normalize()));
-  g.translate(a.x, a.y, a.z);
+  const dir = b.clone().sub(a); const len = dir.length() || 0.001; dir.normalize();
+  const seed = ++branchSeed * 17.31;
+  const perp = Math.abs(dir.y) < 0.9 ? V3(0, 1, 0).cross(dir).normalize() : V3(1, 0, 0).cross(dir).normalize();
+  const perp2 = dir.clone().cross(perp);
+  const bend = Math.min(0.16, len * 0.09) * (r0 > 0.05 ? 1 : 0.4);
+  const m1 = a.clone().addScaledVector(dir, len * 0.33)
+    .addScaledVector(perp, Math.sin(seed) * bend).addScaledVector(perp2, Math.cos(seed * 1.7) * bend);
+  const m2 = a.clone().addScaledVector(dir, len * 0.68)
+    .addScaledVector(perp, Math.sin(seed + 2.1) * bend * 0.7).addScaledVector(perp2, Math.cos(seed * 1.3 + 1) * bend * 0.7);
+  const curve = new THREE.CatmullRomCurve3([a, m1, m2, b]);
+  const radial = r0 > 0.13 ? 8 : r0 > 0.05 ? 6 : 4;
+  const rings = r0 > 0.13 ? 5 : r0 > 0.05 ? 4 : 2;
+  const frames = curve.computeFrenetFrames(rings, false);
+  const pos = [], uv = [], idx = [];
+  for (let i = 0; i <= rings; i++) {
+    const t = i / rings, c = curve.getPoint(t);
+    // taper + flared base where the branch exits its parent
+    let rad = r0 + (r1 - r0) * t;
+    rad *= 1 + 0.55 * Math.exp(-t * 7) * (r0 > 0.04 ? 1 : 0.3);
+    if (a.y < 0.25) rad *= 1 + 0.8 * Math.exp(-Math.max(0, c.y) * 4); // root flare
+    const N = frames.normals[i], B = frames.binormals[i];
+    for (let j = 0; j <= radial; j++) {
+      const th = (j / radial) * TAU;
+      const nx = Math.cos(th), nz = Math.sin(th);
+      const nrm = V3(N.x * nx + B.x * nz, N.y * nx + B.y * nz, N.z * nx + B.z * nz);
+      // bark ridges: noise displacement along the normal, stronger on trunks
+      const disp = 1 + (vnoise(c.x * 3.1 + nx * 1.7 + seed, c.y * 2.3, c.z * 3.1 + nz * 1.7) - 0.5) * (r0 > 0.08 ? 0.34 : 0.16);
+      pos.push(c.x + nrm.x * rad * disp, c.y + nrm.y * rad * disp, c.z + nrm.z * rad * disp);
+      uv.push(j / radial, t * len * 0.55);
+    }
+  }
+  for (let i = 0; i < rings; i++) for (let j = 0; j < radial; j++) {
+    const o = i * (radial + 1) + j;
+    idx.push(o, o + radial + 1, o + 1, o + 1, o + radial + 1, o + radial + 2);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setIndex(idx);
   parts.push(tag(paint(g, color, 0.1), 0));
 }
-// leaf card: bent diamond, 2 triangles, kind=1
-function leafCard(parts, pos, size, color, rng, droop = 0.35) {
-  const w = size * (0.32 + rng() * 0.2), l = size;
-  const pts = [0, 0, 0, -w, l * 0.45, droop * l * 0.4, 0, l, droop * l, w, l * 0.45, droop * l * 0.4];
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
-  g.setIndex([0, 1, 2, 0, 2, 3]);
-  const e = new THREE.Euler((rng() - 0.5) * 1.6 - 0.5, rng() * TAU, (rng() - 0.5) * 1.2);
+// Leaf card: curved 3x2 quad with alpha-clipped leaf-cluster texture (kind=1).
+// Normals can be overridden with canopy-sphere normals so light wraps the crown.
+function leafCard(parts, pos, size, color, rng, droop = 0.35, canopyN = null) {
+  const w = size * (0.85 + rng() * 0.4), l = size * 1.5;
+  const g = new THREE.PlaneGeometry(w, l, 2, 1);
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i), y = p.getY(i), t = y / l + 0.5;
+    p.setZ(i, droop * l * t * t * 0.55 - Math.abs(x) * 0.38); // cup + droop
+  }
+  g.translate(0, l * 0.32, 0);
+  const e = new THREE.Euler((rng() - 0.5) * 1.5 - 0.55, rng() * TAU, (rng() - 0.5) * 1.1);
   g.applyMatrix4(new THREE.Matrix4().makeRotationFromEuler(e));
   g.translate(pos.x, pos.y, pos.z);
-  parts.push(tag(paint(g, color, 0.16), 1));
+  const painted = paint(g, color, 0.16);
+  if (canopyN) { // transfer outer-sphere normal to every vertex of the card
+    const n = painted.attributes.normal;
+    for (let i = 0; i < n.count; i++) n.setXYZ(i, canopyN.x, canopyN.y, canopyN.z);
+  }
+  parts.push(tag(painted, 1));
 }
 function leafCluster(parts, center, radius, count, colors, rng, size = 0.42) {
   for (let i = 0; i < count; i++) {
     const th = rng() * TAU, ph = Math.acos(2 * rng() - 1), rr = radius * Math.cbrt(rng());
     const p = V3(center.x + rr * Math.sin(ph) * Math.cos(th), center.y + rr * Math.cos(ph) * 0.62, center.z + rr * Math.sin(ph) * Math.sin(th));
-    leafCard(parts, p, size * (0.75 + rng() * 0.6), colors[(rng() * colors.length) | 0], rng);
+    const cn = p.clone().sub(center); cn.y = cn.y / 0.62 + radius * 0.35; cn.normalize();
+    leafCard(parts, p, size * (0.95 + rng() * 0.7), colors[(rng() * colors.length) | 0], rng, 0.35, cn);
   }
 }
 function blossoms(parts, spots, color, rng, n = 26, r = 0.09) {
@@ -800,7 +858,7 @@ function growTree(parts, rng, { h, spread, trunk, leaf, blossom, lean = 0, flatT
     if (depth <= 2) spots.push(end);
   }
   grow(V3(0, -0.1, 0), V3(lean, 1, 0).normalize(), h * 0.42, Math.max(0.14, h * 0.045), 4);
-  spots.forEach((s) => leafCluster(parts, s, 0.62 + spread * 0.4, 24, leaf, rng, 0.3));
+  spots.forEach((s) => leafCluster(parts, s, 0.62 + spread * 0.4, 17, leaf, rng, 0.34));
   if (blossom) blossoms(parts, spots, blossom, rng, 30);
   return spots;
 }
@@ -841,7 +899,7 @@ function broadLeaf(parts, rng, origin, yaw, len, wid, color, tilt = 0.7) {
   }
   g.translate(0, len / 2, 0); g.rotateX(tilt); g.rotateY(yaw);
   g.translate(origin.x, origin.y, origin.z);
-  parts.push(tag(paint(g, color, 0.1), 1));
+  parts.push(tag(paint(g, color, 0.1), 3));
 }
 function shrub(parts, rng, { h, leaf, blossom, stems = 7, r = 0.9 }) {
   const spots = [];
@@ -901,35 +959,74 @@ const detailedBuilders = [
               blossoms(p, [V3(0.4, 2.5, 0.3), V3(-0.4, 2.5, -0.2)], 0xd98a2c, r, 8, 0.17); },
 ];
 
-const matUniforms = { uTime: windTime, uMat: { value: 0 }, uSwayAmp: { value: 0.05 } };
-const detailedMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, metalness: 0.0, side: THREE.DoubleSide });
+// Procedural leaf-cluster texture: many small leaves, alpha cutout (no external assets)
+function leafClusterTexture() {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d'); g.clearRect(0, 0, 256, 256);
+  const rng = mulberry(99);
+  for (let i = 0; i < 150; i++) {
+    const x = 20 + rng() * 216, y = 20 + rng() * 216;
+    const a = rng() * TAU, L = 17 + rng() * 24, W = L * (0.34 + rng() * 0.18);
+    const tone = 0.72 + rng() * 0.5;
+    g.save(); g.translate(x, y); g.rotate(a);
+    g.fillStyle = `rgba(${Math.round(235 * tone)},${Math.round(245 * tone)},${Math.round(225 * tone)},1)`;
+    g.beginPath(); g.moveTo(0, -L / 2);
+    g.quadraticCurveTo(W, -L * 0.12, 0, L / 2);
+    g.quadraticCurveTo(-W, -L * 0.12, 0, -L / 2); g.fill();
+    g.strokeStyle = 'rgba(90,110,80,0.55)'; g.lineWidth = 1.4;
+    g.beginPath(); g.moveTo(0, -L / 2); g.lineTo(0, L / 2); g.stroke();
+    g.restore();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4;
+  return t;
+}
+const matUniforms = { uTime: windTime, uMat: { value: 0 }, uSwayAmp: { value: 0.05 }, uLeafTex: { value: leafClusterTexture() } };
+const detailedMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, metalness: 0.0, side: THREE.DoubleSide, alphaTest: 0.42 });
 detailedMat.onBeforeCompile = (shader) => {
   Object.assign(shader.uniforms, matUniforms);
-  shader.vertexShader = 'uniform float uTime; uniform float uSwayAmp;\nattribute float sway;\nattribute float kind;\nvarying float vKind;\nvarying vec3 vLocal;\n' +
+  shader.vertexShader = 'uniform float uTime; uniform float uSwayAmp;\nattribute float sway;\nattribute float kind;\nvarying float vKind;\nvarying vec3 vLocal;\nvarying vec2 vUv2;\nvarying vec3 vNorm;\n' +
     shader.vertexShader.replace('#include <begin_vertex>',
     `#include <begin_vertex>
-     vKind = kind; vLocal = position;
-     float gust2 = sin(uTime * 1.6 + modelMatrix[3].x * 0.4 + position.z) + 0.5 * sin(uTime * 3.1 + position.x * 2.0);
+     vKind = kind; vLocal = position; vUv2 = uv; vNorm = normal;
+     // layered wind: slow gust + branch sway + leaf flutter, masked by sway weight (trunk rooted)
+     float gust2 = sin(uTime * 1.1 + modelMatrix[3].x * 0.35 + position.z * 0.6)
+       + 0.55 * sin(uTime * 2.3 + position.x * 1.4 + position.y)
+       + 0.3 * sin(uTime * 4.7 + position.x * 5.0 + position.z * 4.0) * step(0.5, kind) * step(kind, 1.5);
      transformed.x += gust2 * sway * uSwayAmp;
-     transformed.z += gust2 * sway * uSwayAmp * 0.45;`);
-  shader.fragmentShader = 'uniform float uMat;\nvarying float vKind;\nvarying vec3 vLocal;\n' +
+     transformed.z += gust2 * sway * uSwayAmp * 0.45;
+     transformed.y += gust2 * sway * uSwayAmp * 0.18;`);
+  shader.fragmentShader = 'uniform float uMat;\nuniform sampler2D uLeafTex;\nvarying float vKind;\nvarying vec3 vLocal;\nvarying vec2 vUv2;\nvarying vec3 vNorm;\n' +
     'float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }\n' +
     shader.fragmentShader
     .replace('#include <color_fragment>', `#include <color_fragment>
      if (uMat > 0.5) {
-       if (vKind < 0.5) { // bark: cracked plates + moss climbing from the base
-         float crack = hash12(vec2(floor(atan(vLocal.z, vLocal.x) * 9.0), floor(vLocal.y * 7.0)));
-         diffuseColor.rgb *= 0.72 + crack * 0.5;
+       if (vKind < 0.5) { // bark: triplanar cracked plates (no stretch on twisted branches) + moss
+         vec3 bw = pow(abs(normalize(vNorm)), vec3(4.0)); bw /= (bw.x + bw.y + bw.z);
+         float cX = hash12(floor(vLocal.zy * vec2(16.0, 7.0)));
+         float cY = hash12(floor(vLocal.xz * vec2(16.0, 16.0)));
+         float cZ = hash12(floor(vLocal.xy * vec2(16.0, 7.0)));
+         float crack = cX * bw.x + cY * bw.y + cZ * bw.z;
+         float ridge = 0.82 + 0.36 * sin((vLocal.y * 6.0 + crack * 9.0));
+         diffuseColor.rgb *= (0.66 + crack * 0.55) * ridge;
          float moss = smoothstep(2.6, 0.15, vLocal.y) * (0.35 + 0.65 * hash12(floor(vLocal.xz * 14.0) + floor(vLocal.y * 9.0)));
          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.16, 0.34, 0.14), clamp(moss, 0.0, 0.75));
-       } else if (vKind < 1.5) { // leaves: light-through translucency approximation
-         float vein = 0.9 + 0.2 * hash12(floor(vLocal.xy * 22.0) + floor(vLocal.z * 22.0));
+       } else if (vKind < 1.5) { // leaves: alpha cluster texture + backlit SSS glow
+         vec4 lt = texture2D(uLeafTex, vUv2);
+         if (lt.a < 0.42) discard;
+         diffuseColor.rgb *= lt.rgb * 1.12;
+         vec3 V = normalize(vViewPosition);
+         float back = pow(clamp(dot(normalize(vNorm), V) * 0.5 + 0.5, 0.0, 1.0), 2.0);
+         float rim = pow(1.0 - abs(dot(normalize(vNorm), V)), 2.0);
+         diffuseColor.rgb += diffuseColor.rgb * vec3(0.42, 0.62, 0.2) * (back * 0.55 + rim * 0.35) * smoothstep(0.6, 4.5, vLocal.y);
+       } else if (vKind > 2.5) { // broad leaves: vein shading + SSS, solid
+         float vein = 0.88 + 0.24 * abs(sin(vUv2.x * 3.14159));
          diffuseColor.rgb *= vein;
-         diffuseColor.rgb += diffuseColor.rgb * vec3(0.35, 0.55, 0.18) * smoothstep(1.0, 5.0, vLocal.y);
+         diffuseColor.rgb += diffuseColor.rgb * vec3(0.3, 0.48, 0.16) * smoothstep(0.4, 3.0, vLocal.y);
        }
      }`)
     .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
-     if (uMat > 0.5) roughnessFactor = vKind < 0.5 ? 0.95 : (vKind < 1.5 ? 0.62 : 0.45);`);
+     if (uMat > 0.5) roughnessFactor = vKind < 0.5 ? 0.95 : (vKind < 1.5 || vKind > 2.5 ? 0.62 : 0.45);`);
 };
 
 // Build detailed twin for every specimen; keep the original for Flat.
