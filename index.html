@@ -1873,25 +1873,111 @@ seedLabel.addEventListener('click', () => queueSeed(DEFAULT_SEED)); // tap seed 
 refreshSeedUI();
 globalThis.__flora = { get seed() { return currentSeed; }, setSeed, get rebuildMs() { return lastRebuildMs; } };
 // ---------- Procedural locomotion (no rig: code-driven gaits) ----------
-// Per-species gait params: speed, stride length, step lift, body bob,
-// spine undulation, idle/walk durations, wander radius around home.
+// Animation-terms upgrade, all procedural:
+// - Foot locking: planted feet are world-space targets; each frame the hip
+//   pitch/roll/yaw + leg stretch are solved from the inverse body transform
+//   (heading, lean, slope, bob, spine yaw, breathing), so a stance foot is
+//   world-fixed by construction and cannot skate (until stretch caps hit).
+// - Stride warping: stride length grows with speed; step frequency is
+//   capped per species, past which stride lengthens instead of feet
+//   cycling faster. Phase integrates the warped frequency.
+// - Duty factor per species (stance fraction of the cycle): stalkers and
+//   waders long, burst runners / bounding mongoose short (suspension).
+// - Counter-rotation: pelvis yaw vs head and tail counter-yaw; shoulder
+//   vs hip girdle yaw at quadruped leg roots; wing sweep vs body roll.
+// - Overlapping action + kinetic chain: per-part damped springs (tail
+//   segments, head, wings/flippers) with a tail -> spine -> head
+//   phase-lagged wave; rear flippers lag front on the honu.
+// - Additive lean: pitch from acceleration, roll banking into turns,
+//   layered on top of gait pitch/roll and slope alignment.
+// - Surface-normal alignment: body pitch/roll follow the ground gradient
+//   (partial, spring-smoothed); every foot plants at its own ground height.
+// - Anticipation / hang time / landing recovery: crouch before hops and
+//   bursts, apex-dwell hop arcs + suspension phases when no foot is in
+//   stance, squash-and-settle on landing and burst stops.
+// - Inertialization: speed is accel/decel limited and every pose layer is
+//   a spring carrying velocity across idle/walk/hop transitions; feet
+//   always swing from their current plant, never teleport.
+// - Motion warping: hop root trajectories warp so the final hop lands
+//   exactly on the target and perch hops stay inside the perch disc.
+// Skipped honestly: hand IK (no hands) and active ragdoll (no physics).
 const GAITS = [
-  [/Aeʻo/,        { speed: 0.32, stride: 0.55, lift: 0.16, bob: 0.02, spine: 0.03, idle: [2.5, 5], walk: [3, 6], radius: 1.1, peck: 0.7 }],
-  [/ʻAlae/,       { speed: 0.45, stride: 0.4, lift: 0.07, bob: 0.03, spine: 0.04, idle: [1.5, 3.5], walk: [2.5, 5], radius: 1.3, peck: 0.5, headPump: 1 }],
-  [/ʻAukuʻu/,     { speed: 0.16, stride: 0.45, lift: 0.1, bob: 0.01, spine: 0.02, idle: [4, 8], walk: [2, 4], radius: 0.7, peck: 0.9 }],
-  [/Kōlea/,       { speed: 1.5, stride: 0.5, lift: 0.09, bob: 0.025, spine: 0.03, idle: [1.2, 2.6], walk: [0.7, 1.4], radius: 2.2, peck: 0.8, burst: 1 }],
-  [/Cardinal/,    { speed: 0.8, stride: 0.32, lift: 0.06, bob: 0.04, spine: 0.05, idle: [1, 2.5], walk: [1, 2.2], radius: 1.2, peck: 0.9, hop: 0.5 }],
-  [/Mynah/,       { speed: 1.05, stride: 0.38, lift: 0.07, bob: 0.035, spine: 0.05, idle: [0.8, 2], walk: [1.2, 2.6], radius: 1.7, peck: 0.7, headPump: 1 }],
-  [/Moa/,         { speed: 0.62, stride: 0.45, lift: 0.11, bob: 0.045, spine: 0.06, idle: [1.5, 3.5], walk: [2.5, 5], radius: 1.9, peck: 1, strut: 1 }],
-  [/Puaʻa/,       { speed: 0.55, stride: 0.6, lift: 0.07, bob: 0.03, spine: 0.05, idle: [2.5, 5], walk: [3, 6], radius: 1.7, peck: 0.65, quad: 1 }],
-  [/Mongoose/,    { speed: 1.35, stride: 0.55, lift: 0.08, bob: 0.06, spine: 0.16, idle: [0.8, 2.2], walk: [1, 2.4], radius: 3.2, peck: 0.3, quad: 1, bound: 1 }],
-  [/Gecko/,       { speed: 0.85, stride: 0.3, lift: 0.035, bob: 0.012, spine: 0.3, idle: [1.5, 4], walk: [0.5, 1.2], radius: 0.55, peck: 0, quad: 1, burst: 1 }],
-  [/ʻApapane|ʻElepaio/, { speed: 0.5, stride: 0.3, lift: 0.05, bob: 0.05, spine: 0.05, idle: [0.8, 2], walk: [0.4, 0.9], radius: 0.45, peck: 0.6, hop: 1 }],
+  [/Aeʻo/,        { speed: 0.32, stride: 0.55, lift: 0.16, bob: 0.02, spine: 0.03, idle: [2.5, 5], walk: [3, 6], radius: 1.1, peck: 0.7, duty: 0.68 }],
+  [/ʻAlae/,       { speed: 0.45, stride: 0.4, lift: 0.07, bob: 0.03, spine: 0.04, idle: [1.5, 3.5], walk: [2.5, 5], radius: 1.3, peck: 0.5, headPump: 1, duty: 0.55 }],
+  [/ʻAukuʻu/,     { speed: 0.16, stride: 0.45, lift: 0.1, bob: 0.01, spine: 0.02, idle: [4, 8], walk: [2, 4], radius: 0.7, peck: 0.9, duty: 0.65 }],
+  [/Kōlea/,       { speed: 1.5, stride: 0.5, lift: 0.09, bob: 0.025, spine: 0.03, idle: [1.2, 2.6], walk: [0.7, 1.4], radius: 2.2, peck: 0.8, burst: 1, duty: 0.42, fcap: 1.3 }],
+  [/Cardinal/,    { speed: 0.8, stride: 0.32, lift: 0.06, bob: 0.04, spine: 0.05, idle: [1, 2.5], walk: [1, 2.2], radius: 1.2, peck: 0.9, hop: 1, hopLen: 0.5, hopH: 0.1, duty: 0.5 }],
+  [/Mynah/,       { speed: 1.05, stride: 0.38, lift: 0.07, bob: 0.035, spine: 0.05, idle: [0.8, 2], walk: [1.2, 2.6], radius: 1.7, peck: 0.7, headPump: 1, duty: 0.5 }],
+  [/Moa/,         { speed: 0.62, stride: 0.45, lift: 0.11, bob: 0.045, spine: 0.06, idle: [1.5, 3.5], walk: [2.5, 5], radius: 1.9, peck: 1, strut: 1, duty: 0.6 }],
+  [/Puaʻa/,       { speed: 0.55, stride: 0.6, lift: 0.07, bob: 0.03, spine: 0.05, idle: [2.5, 5], walk: [3, 6], radius: 1.7, peck: 0.65, quad: 1, duty: 0.55 }],
+  [/Mongoose/,    { speed: 1.35, stride: 0.55, lift: 0.08, bob: 0.06, spine: 0.16, idle: [0.8, 2.2], walk: [1, 2.4], radius: 3.2, peck: 0.3, quad: 1, bound: 1, duty: 0.38, fcap: 1.3 }],
+  [/Gecko/,       { speed: 0.85, stride: 0.3, lift: 0.035, bob: 0.012, spine: 0.3, idle: [1.5, 4], walk: [0.5, 1.2], radius: 0.55, peck: 0, quad: 1, burst: 1, duty: 0.55, fcap: 1.5 }],
+  [/ʻApapane|ʻElepaio/, { speed: 0.5, stride: 0.3, lift: 0.05, bob: 0.05, spine: 0.05, idle: [0.8, 2], walk: [0.4, 0.9], radius: 0.45, peck: 0.6, hop: 1, hopLen: 0.42, hopH: 0.13, duty: 0.5 }],
 ];
 const gaitFor = (name) => (GAITS.find(([re]) => re.test(name)) || [null,
-  { speed: 0.6, stride: 0.4, lift: 0.07, bob: 0.03, spine: 0.04, idle: [1.5, 3.5], walk: [2, 4], radius: 1.4, peck: 0.6 }])[1];
+  { speed: 0.6, stride: 0.4, lift: 0.07, bob: 0.03, spine: 0.04, idle: [1.5, 3.5], walk: [2, 4], radius: 1.4, peck: 0.6, duty: 0.55 }])[1];
 const locoRng = mulberry(0x10C0);
 const randRange = ([a, b]) => a + locoRng() * (b - a);
+const clampN = (v, a, b) => Math.max(a, Math.min(b, v));
+const smooth01 = (x) => { x = clampN(x, 0, 1); return x * x * (3 - 2 * x); };
+const angDiff = (a) => { while (a > Math.PI) a -= TAU; while (a < -Math.PI) a += TAU; return a; };
+// Damped spring carrying velocity across state changes (inertialization /
+// overlapping action). Semi-implicit Euler, substepped, dt-based.
+const mkSpring = () => ({ x: 0, v: 0 });
+function spring(s, target, stiff, damp, dt) {
+  const n = Math.max(1, Math.ceil(dt / 0.008)), h = dt / n;
+  for (let i = 0; i < n; i++) { s.v += ((target - s.x) * stiff - s.v * damp) * h; s.x += s.v * h; }
+  return s.x;
+}
+// Rest foot point of a leg: mean of its lowest vertices (toes / hoof / pads).
+function legRest(leg) {
+  if (leg.userData.footRest) return leg.userData;
+  let minY = Infinity;
+  leg.children.forEach((c) => { if (c.isMesh) { const p = c.geometry.attributes.position;
+    for (let i = 0; i < p.count; i++) minY = Math.min(minY, p.getY(i)); } });
+  let sx = 0, sz = 0, n = 0;
+  leg.children.forEach((c) => { if (c.isMesh) { const p = c.geometry.attributes.position;
+    for (let i = 0; i < p.count; i++) if (p.getY(i) < minY + 0.025) { sx += p.getX(i); sz += p.getZ(i); n++; } } });
+  leg.userData.footRest = new THREE.Vector3(n ? sx / n : 0, minY, n ? sz / n : 0);
+  leg.userData.hipRest = leg.position.clone();
+  return leg.userData;
+}
+// Gait phase offset per leg: biped alternate, trot diagonal pairs,
+// mongoose bound (front pair / hind pair), gecko lateral sequence, hop together.
+function phaseOffset(G, side, front) {
+  if (G.hop) return 0;
+  if (G.bound) return (front > 0 ? 0 : 0.5) + (side > 0 ? 0.03 : 0);
+  if (G.quad && G.spine > 0.2) return front > 0 ? (side < 0 ? 0 : 0.5) : (side > 0 ? 0.25 : 0.75);
+  if (G.quad) return side * front > 0 ? 0 : 0.5;
+  return side > 0 ? 0 : 0.5;
+}
+const _e = new THREE.Euler(), _q = new THREE.Quaternion(), _v = new THREE.Vector3();
+const _v2 = new THREE.Vector3(), _v3 = new THREE.Vector3(), _q2 = new THREE.Quaternion(), _q3 = new THREE.Quaternion();
+const baseYAt = (mode, o, x, z) => mode === 'perch' || mode === 'cling' ? o[1]
+  : mode === 'wade' ? coveY - 0.15 : sampleGroundY(x, z);
+// World position of a foot in neutral stance under a predicted body pose.
+// Ground modes then snap Y to that foot's own ground height (slope-aware).
+function neutralFoot(g, leg, px, pz, heading, mode, o) {
+  const { footRest, hipRest } = legRest(leg);
+  _v.set(hipRest.x + footRest.x, hipRest.y + footRest.y, hipRest.z + footRest.z);
+  _e.set(mode === 'cling' ? -Math.PI / 2 : 0, heading, 0, 'YXZ'); _q.setFromEuler(_e);
+  _v.applyQuaternion(_q).multiplyScalar(g.scale.x);
+  _v.x += px; _v.y += baseYAt(mode, o, px, pz); _v.z += pz;
+  if (mode === 'walk') _v.y = sampleGroundY(_v.x, _v.z);
+  else if (mode === 'wade') _v.y = coveY - 0.15;
+  else if (mode === 'perch') _v.y = o[1];
+  return _v.clone();
+}
+// Stride warping: stride grows with speed, frequency capped; past the cap
+// stride lengthens so foot speed still matches ground speed (no skate).
+function strideWarp(L, G) {
+  const sn = clampN(L.speedNow / G.speed, 0, 1);
+  let stride = G.stride * (0.3 + 0.5 * Math.pow(sn, 0.8));
+  const fCap = (G.speed / (2 * G.stride)) * (G.fcap || 1.1);
+  let freq = L.speedNow > 0.005 ? L.speedNow / (2 * stride) : 0;
+  if (freq > fCap) { freq = fCap; stride = L.speedNow / (2 * freq); }
+  L.freq = freq; L.strideEff = stride;
+}
 let lastWildT = null;
 function updateWildlife(t) {
   const dt = lastWildT === null ? 0.016 : Math.min(0.05, Math.max(0.001, t - lastWildT));
@@ -1903,119 +1989,317 @@ function updateWildlife(t) {
         : mode === 'walk' || mode === 'wade' ? [o[0], o[1]] : [0, 0];
       u.loco = { gait: gaitFor(u.name), home, x: home[0], z: home[1],
         heading: locoRng() * TAU, phase: locoRng() * TAU, state: 'idle',
-        timer: randRange([0.5, 3]), tx: home[0], tz: home[1], speedNow: 0, turn: 0 };
+        timer: randRange([0.5, 3]), tx: home[0], tz: home[1], speedNow: 0, turn: 0,
+        freq: 0, strideEff: 0.4, feet: [], hop: null, airborne: false, support: 0,
+        accelSm: mkSpring(), blend: mkSpring(), leanP: mkSpring(), leanR: mkSpring(),
+        slopeP: mkSpring(), slopeR: mkSpring(), turnSm: mkSpring(), crouch: mkSpring(),
+        hang: mkSpring(), headP: mkSpring(), headY: mkSpring(), pelvis: mkSpring() };
     }
-    const L = u.loco, G = L.gait;
-    // breathing + spring-lag tail chain on detailed twin
+    const L = u.loco, G = L.gait, ph = L.phase;
+    // Breathing + overlapping-action tail chain: each segment its own spring,
+    // counter-rotating against the pelvis, lagging further per segment.
+    const breath = 1 + Math.sin(t * 2.2 + i * 1.7) * 0.012;
     if (detail.visible) {
-      detail.scale.set(1, 1 + Math.sin(t * 2.2 + i * 1.7) * 0.012, 1);
-      const target = Math.sin(t * 3.1 + i * 2.3) * 0.14 - L.turn * 1.6
-        + (L.state === 'walk' ? Math.sin(L.phase) * G.spine * 1.4 : 0);
-      u.springV += (target - u.springX) * 0.07; u.springV *= 0.84; u.springX += u.springV;
-      u.spring.forEach((sp, k) => { sp.rotation.y = u.springX * (1 + k * 0.25);
-        sp.rotation.x = Math.sin(t * 4.3 + i + k) * 0.05; });
+      detail.scale.set(1, breath, 1);
+      u.spring.forEach((sp, k) => {
+        const ud = sp.userData;
+        if (!ud.sy) { ud.sy = mkSpring(); ud.sx = mkSpring(); }
+        const tailT = Math.sin(t * 2.6 + i * 2.3 + k * 0.7) * 0.1 * (1 - L.blend.x)
+          - L.blend.x * G.spine * 2.4 * Math.sin(ph - k * 0.45) - L.turnSm.x * 0.3;
+        sp.rotation.y = spring(ud.sy, tailT * (1 + k * 0.2), 70 / (1 + k * 0.8), 10, dt);
+        const pitchT = Math.sin(ph - 0.9 - k * 0.45) * 0.07 * L.blend.x
+          + clampN(-L.accelSm.x * 0.04, -0.18, 0.18) + L.crouch.x * 0.22;
+        sp.rotation.x = spring(ud.sx, pitchT, 60 / (1 + k * 0.8), 10, dt);
+      });
     }
     if (mode === 'fly') {
       const [cx, h, cz, r, speed, rate, size] = o;
       const bat = /Bat/.test(u.name), iwa = /ʻIwa/.test(u.name);
       const wob = bat ? Math.sin(t * 2.7 + i) * 0.7 : 0; // bat erratic path
       const a = t * speed + i + wob * 0.12, rr = r + wob;
+      g.rotation.order = 'YXZ';
       g.position.set(cx + Math.cos(a) * rr, h + Math.sin(t * 0.7 + i) * 0.4 + (bat ? Math.sin(t * 5.1) * 0.25 : 0),
         cz + Math.sin(a) * rr);
       g.rotation.y = -a;
-      g.rotation.z = 0.32 + Math.sin(t * 0.9 + i) * 0.08; // bank into the turn
+      g.rotation.z = 0.32 + Math.sin(t * 0.9 + i) * 0.08 + (bat ? Math.cos(t * 2.7 + i) * 0.18 : 0); // bank lean
       g.rotation.x = Math.sin(t * 1.3 + i) * 0.05;
-      // flap bursts with glide phases (frigatebird mostly glides)
       const burst = iwa ? Math.max(0, Math.sin(t * 0.35 + i)) ** 3
         : 0.35 + 0.65 * Math.max(0, Math.sin(t * (bat ? 1.6 : 0.55) + i * 2));
-      wings.forEach((w) => {
-        w.rotation.z = w.userData.side * (Math.sin(t * rate + i) * size * burst
-          + (1 - burst) * 0.16); // glide dihedral
-        w.rotation.x = Math.cos(t * rate + i) * 0.12 * burst; // wing pitch lag
+      wings.forEach((w) => { // wing follow-through spring + tip pitch lag
+        if (!w.userData.flap) w.userData.flap = mkSpring();
+        const target = w.userData.side * (Math.sin(t * rate + i) * size * burst + (1 - burst) * 0.16);
+        w.rotation.z = spring(w.userData.flap, target, 110, 15, dt);
+        w.rotation.x = Math.cos(t * rate + i - 0.6) * 0.12 * burst;
+        w.rotation.y = -w.userData.side * Math.sin(t * 0.9 + i) * 0.05; // counter-sweep
       });
       return;
     }
-    if (mode === 'swim') { // honu: power stroke + glide, body roll/pitch
+    if (mode === 'swim') { // honu: power stroke + glide, flipper chain lag
       const [r, speed] = o, a = t * speed;
       const stroke = Math.sin(t * 2.1);
+      g.rotation.order = 'YXZ';
       g.position.set(COVE.x + Math.cos(a) * r, coveY - 0.1 + Math.sin(t * 1.05) * 0.06, COVE.z + Math.sin(a) * r);
       g.rotation.y = -a;
-      g.rotation.z = stroke * 0.07; g.rotation.x = Math.cos(t * 2.1) * 0.05;
+      g.rotation.z = stroke * 0.07 + 0.1; // additive bank into the circle
+      g.rotation.x = Math.cos(t * 2.1) * 0.05;
       wings.forEach((w) => {
-        const ph = t * 2.1 - (w.userData.rear ? 1.1 : 0); // rear flippers lag
-        w.rotation.z = Math.sin(ph) * (w.userData.rear ? 0.22 : 0.42) * w.userData.side;
-        w.rotation.y = Math.cos(ph) * 0.18 * w.userData.side; // feathering
+        if (!w.userData.flap) w.userData.flap = mkSpring();
+        const wph = t * 2.1 - (w.userData.rear ? 1.1 : 0); // kinetic chain front -> rear
+        const target = Math.sin(wph) * (w.userData.rear ? 0.22 : 0.42) * w.userData.side;
+        w.rotation.z = spring(w.userData.flap, target, 80, 13, dt); // overlapping action
+        w.rotation.y = Math.cos(wph - 0.5) * 0.18 * w.userData.side; // feathering lag
       });
       return;
     }
-    // ---- ground / wade / perch / cling: idle <-> walk state machine ----
+    // ---- ground / wade / perch / cling ----
+    g.rotation.order = 'YXZ'; detail.rotation.order = 'YXZ';
+    const legs = u.legs || [];
+    legs.forEach((leg, li) => {
+      leg.rotation.order = 'YXZ';
+      if (!L.feet[li]) {
+        const p = neutralFoot(g, leg, L.x, L.z, L.heading, mode, o);
+        L.feet[li] = { off: phaseOffset(G, leg.userData.side, leg.userData.front),
+          plant: p.clone(), from: p.clone(), to: p.clone(),
+          stepping: false, t: 0, dur: 0.25, stance: true, armed: true };
+      }
+    });
+    // State machine: idle -> anticip (crouch/weight-shift) -> walk ->
+    // settle (landing recovery / braking) -> idle.
     L.timer -= dt;
-    if (L.timer <= 0) {
-      if (L.state === 'idle') {
-        L.state = 'walk'; L.timer = randRange(G.walk);
-        const ang = locoRng() * TAU, rad = G.radius * (0.35 + locoRng() * 0.65);
-        L.tx = L.home[0] + Math.cos(ang) * rad; L.tz = L.home[1] + Math.sin(ang) * rad;
-      } else { L.state = 'idle'; L.timer = randRange(G.idle); }
+    const distT = Math.hypot(L.tx - L.x, L.tz - L.z);
+    if (L.state === 'idle' && L.timer <= 0) {
+      const ang = locoRng() * TAU, rad = G.radius * (0.35 + locoRng() * 0.65);
+      L.tx = L.home[0] + Math.cos(ang) * rad; L.tz = L.home[1] + Math.sin(ang) * rad;
+      L.state = 'anticip'; L.timer = G.hop ? 0.22 : G.burst ? 0.16 : 0.1;
+    } else if (L.state === 'anticip' && L.timer <= 0) {
+      L.state = 'walk'; L.timer = randRange(G.walk);
+      if (G.hop) startHop(g, L, G);
+    } else if (L.state === 'walk' && !G.hop && (L.timer <= 0 || distT < 0.1)) {
+      L.state = 'settle'; L.timer = 0.45; L.leanP.v += G.burst ? 1.1 : 0.45; // recovery kick
+    } else if (L.state === 'settle' && L.timer <= 0 && L.speedNow < 0.03) {
+      L.state = 'idle'; L.timer = randRange(G.idle);
     }
-    let moving = 0;
-    if (L.state === 'walk') {
+    function startHop(gg, LL, GG) {
+      const dx = LL.tx - LL.x, dz = LL.tz - LL.z, dist = Math.hypot(dx, dz);
+      let len = Math.min(dist, GG.hopLen || 0.5);
+      if (dist < (GG.hopLen || 0.5) * 1.5) len = dist; // motion warp: land on target
+      const dirx = dist > 0.001 ? dx / dist : Math.sin(LL.heading);
+      const dirz = dist > 0.001 ? dz / dist : Math.cos(LL.heading);
+      let toX = LL.x + dirx * len, toZ = LL.z + dirz * len;
+      const hx = toX - LL.home[0], hz = toZ - LL.home[1], hd = Math.hypot(hx, hz);
+      const maxR = GG.radius + 0.15; // warp endpoint inside perch/home disc
+      if (hd > maxR) { toX = LL.home[0] + hx / hd * maxR; toZ = LL.home[1] + hz / hd * maxR;
+        len = Math.hypot(toX - LL.x, toZ - LL.z); }
+      LL.hop = { phase: 'crouch', t: 0, dur: 0.16, fromX: LL.x, fromZ: LL.z, toX, toZ, len };
+    }
+    // Movement
+    const prevSpeed = L.speedNow;
+    let turnRateRaw = 0, crouchT = 0, hopY = 0, hopPitch = 0;
+    L.airborne = false;
+    if (L.state === 'anticip') {
+      crouchT = G.hop ? 1 : G.burst ? 0.8 : 0.45;
+      const dh = angDiff(Math.atan2(L.tx - L.x, L.tz - L.z) - L.heading);
+      const applied = clampN(dh, -3.5 * dt, 3.5 * dt);
+      L.heading += applied; turnRateRaw = applied / dt;
+      L.speedNow = Math.max(0, L.speedNow - 4 * dt);
+    } else if (G.hop && L.state === 'walk' && L.hop) {
+      const H = L.hop; H.t += dt;
+      const dhHop = angDiff(Math.atan2(H.toX - H.fromX, H.toZ - H.fromZ) - L.heading);
+      const appliedHop = clampN(dhHop, -6 * dt, 6 * dt);
+      L.heading += appliedHop; turnRateRaw = appliedHop / dt;
+      if (H.phase === 'crouch') { // anticipation
+        crouchT = 1; L.speedNow = Math.max(0, L.speedNow - 5 * dt);
+        if (H.t >= H.dur) { H.phase = 'air'; H.t = 0;
+          H.dur = clampN(H.len / (G.speed * 1.7), 0.3, 0.55); }
+      } else if (H.phase === 'air') { // hang time: apex-dwell arc
+        L.airborne = true;
+        const uu = clampN(H.t / H.dur, 0, 1);
+        const uH = uu - Math.sin(uu * TAU) / TAU * 0.12;
+        L.x = H.fromX + (H.toX - H.fromX) * uH;
+        L.z = H.fromZ + (H.toZ - H.fromZ) * uH;
+        hopY = (G.hopH || 0.12) * g.scale.x * Math.pow(Math.sin(Math.PI * uu), 0.85);
+        hopPitch = (uu - 0.5) * 0.3;
+        L.speedNow += clampN(H.len / H.dur - L.speedNow, -8 * dt, 8 * dt);
+        L.phase += dt * TAU * 1.4;
+        if (uu >= 1) { L.x = H.toX; L.z = H.toZ; H.phase = 'land'; H.t = 0; H.dur = 0.2;
+          L.leanP.v += 0.8; // landing recovery impulse
+          legs.forEach((leg, li) => { const F = L.feet[li];
+            const p = neutralFoot(g, leg, L.x, L.z, L.heading, mode, o);
+            p.x += Math.sin(L.heading) * 0.03; p.z += Math.cos(L.heading) * 0.03;
+            if (mode === 'walk') p.y = sampleGroundY(p.x, p.z);
+            F.plant.copy(p); F.from.copy(p); F.to.copy(p); F.stepping = false; });
+        }
+      } else { // land: squash and recover, then hop again or settle
+        crouchT = 0.85 * (1 - clampN(H.t / H.dur, 0, 1));
+        L.speedNow = Math.max(0, L.speedNow - 5 * dt);
+        if (H.t >= H.dur) {
+          if (L.timer <= 0 || Math.hypot(L.tx - L.x, L.tz - L.z) < 0.08) {
+            L.state = 'settle'; L.timer = 0.3; L.hop = null;
+          } else startHop(g, L, G);
+        }
+      }
+    } else if (L.state === 'walk') {
       const dx = L.tx - L.x, dz = L.tz - L.z, dist = Math.hypot(dx, dz);
-      if (dist < 0.12) { L.state = 'idle'; L.timer = randRange(G.idle); }
-      else {
-        const want = Math.atan2(dx, dz);
-        let dh = want - L.heading;
-        while (dh > Math.PI) dh -= TAU; while (dh < -Math.PI) dh += TAU;
-        const turnRate = (G.burst ? 7 : 3.2) * dt;
-        const applied = Math.max(-turnRate, Math.min(turnRate, dh));
-        L.heading += applied; L.turn = applied / Math.max(dt, 0.001) * 0.12;
-        const accel = G.burst ? 6 : 2.2;
-        L.speedNow = Math.min(G.speed, L.speedNow + accel * dt);
-        moving = L.speedNow / G.speed;
+      const dh = angDiff(Math.atan2(dx, dz) - L.heading);
+      const applied = clampN(dh, -(G.burst ? 6.5 : 3) * dt, (G.burst ? 6.5 : 3) * dt);
+      L.heading += applied; turnRateRaw = applied / dt;
+      const targetSpeed = G.speed * clampN(dist / 0.55, 0.22, 1)
+        * clampN(1 - Math.abs(dh) * 0.3, 0.3, 1); // slow into turns / arrival
+      const rate = targetSpeed > L.speedNow ? (G.burst ? 6.5 : 2.3) : (G.burst ? 8 : 3.4);
+      L.speedNow += clampN(targetSpeed - L.speedNow, -rate * dt, rate * dt);
+      L.x += Math.sin(L.heading) * L.speedNow * dt;
+      L.z += Math.cos(L.heading) * L.speedNow * dt;
+      strideWarp(L, G); L.phase += TAU * L.freq * dt;
+    } else { // idle / settle: decel-limited stop, steps finish under the body
+      L.speedNow = Math.max(0, L.speedNow - (G.burst ? 7 : 3.5) * dt);
+      if (L.speedNow > 0.005) {
         L.x += Math.sin(L.heading) * L.speedNow * dt;
         L.z += Math.cos(L.heading) * L.speedNow * dt;
-        L.phase += (L.speedNow * dt / G.stride) * Math.PI; // stride-locked gait phase
+        strideWarp(L, G); L.phase += TAU * L.freq * dt;
       }
+      if (L.state === 'settle') crouchT = G.burst ? 0.65 : 0.25;
     }
-    if (L.state !== 'walk') { L.speedNow = Math.max(0, L.speedNow - 3 * dt); L.turn *= 0.9; }
-    const ph = L.phase;
-    // body: bob, spine undulation, roll, pitch (bounding flex for mongoose)
-    const bobY = moving * Math.abs(Math.sin(ph)) * G.bob + (G.hop ? moving * Math.max(0, Math.sin(ph)) * 0.09 : 0);
-    const baseY = mode === 'perch' ? o[1] : mode === 'cling' ? o[1]
-      : mode === 'wade' ? coveY - 0.15 : sampleGroundY(L.x, L.z);
-    g.position.set(L.x, baseY + bobY, L.z);
-    g.rotation.y = L.heading;
-    g.rotation.x = mode === 'cling' ? -Math.PI / 2 : moving * Math.sin(ph * 2) * (G.bound ? 0.09 : 0.025);
-    g.rotation.z = moving * Math.sin(ph) * (G.quad ? 0.035 : 0.06); // weight shift
-    if (detail.visible) detail.rotation.y = moving * Math.sin(ph) * G.spine; // spine wave
-    // legs: IK-ish stepping — swing + lift arc, planted stance phase.
-    // Biped alternates; quadruped trots (diagonal pairs); gecko lateral sequence.
-    (u.legs || []).forEach((leg) => {
-      const { side, front } = leg.userData;
-      const off = G.quad ? (side * front > 0 ? 0 : Math.PI) + (G.spine > 0.2 ? front * 0.5 : 0)
-        : (side > 0 ? 0 : Math.PI);
-      const swing = Math.sin(ph + off), lift = Math.max(0, Math.cos(ph + off));
-      leg.rotation.x = swing * (0.42 + G.lift) * moving;
-      leg.rotation.z = side * lift * 0.06 * moving;
-      leg.position.y = leg.userData.hipY + lift * G.lift * moving;
-    });
-    // head: stabilization against body bob + species behavior
-    heads.forEach((hd) => {
-      if (moving > 0.05) {
-        hd.rotation.x = -bobY * 2.2 + Math.sin(ph * 2) * 0.05
-          + (G.strut ? Math.sin(ph * 2) * 0.16 : 0)          // moa head thrust
-          + (G.headPump ? Math.max(0, Math.sin(ph * 2)) * 0.22 : 0); // gallinule/mynah pump
-        hd.position.z = (hd.userData.baseZ ?? (hd.userData.baseZ = hd.position.z))
-          + (G.strut ? Math.sin(ph * 2 - 0.6) * 0.05 * moving : 0);
-        hd.rotation.y = -L.turn * 0.35; // look into turns
-      } else {
-        const peckCycle = Math.sin(t * (G.peck ? 2.6 : 1.4) + i * 2.1);
-        hd.rotation.x = G.peck && peckCycle > 0.55 ? (peckCycle - 0.55) * 1.7 * G.peck
-          : Math.sin(t * 1.8 + i) * 0.09;                    // idle scan / peck / root
-        hd.rotation.y = Math.sin(t * 0.9 + i * 1.3) * 0.45;  // head tracking
+    spring(L.accelSm, clampN((L.speedNow - prevSpeed) / dt, -8, 8), 30, 10, dt);
+    spring(L.turnSm, turnRateRaw, 35, 11, dt);
+    L.turn = L.turnSm.x * 0.12;
+    spring(L.blend, clampN(L.speedNow / G.speed, 0, 1), 42, 12.5, dt);
+    spring(L.crouch, crouchT, 90, 14, dt);
+    // Feet: stance feet locked to world plants; swing feet arc to a
+    // predicted touchdown (body pos at touchdown + half stance travel).
+    const duty = G.duty || 0.55, leadBase = L.strideEff * duty;
+    legs.forEach((leg, li) => {
+      const F = L.feet[li];
+      if (L.airborne) { // tucked under body, trailing
+        const p = neutralFoot(g, leg, L.x, L.z, L.heading, mode, o);
+        p.y += (G.hopH || 0.12) * g.scale.x * 0.45;
+        p.x -= Math.sin(L.heading) * 0.05; p.z -= Math.cos(L.heading) * 0.05;
+        F.plant.copy(p); F.stepping = false; F.stance = false;
+        return;
       }
+      const neutral = neutralFoot(g, leg, L.x, L.z, L.heading, mode, o);
+      const err = Math.hypot(F.plant.x - neutral.x, F.plant.z - neutral.z);
+      const p01 = ((L.phase / TAU + F.off) % 1 + 1) % 1;
+      const otherStepping = L.feet.some((f, j) => j !== li && f.stepping);
+      if (p01 <= duty) F.armed = true; // re-arm only after a stance window
+      let wantStep = false;
+      if (!F.stepping) {
+        if ((L.state === 'walk' || L.state === 'settle') && L.speedNow > 0.03 && !G.hop
+          && ((F.armed && p01 > duty && err > 0.025)
+            || err > clampN(leadBase * 0.65, 0.08, 0.22))) wantStep = true;
+        if ((L.state === 'anticip' || (G.hop && L.state === 'walk')) && err > 0.05) wantStep = true;
+        if ((L.state === 'settle' || L.state === 'idle') && L.speedNow < 0.25 && err > 0.045) wantStep = true;
+        if (otherStepping && !G.bound && err < clampN(leadBase * 0.8, 0.09, 0.3)) wantStep = false;
+      }
+      if (wantStep) {
+        F.stepping = true; F.armed = false; F.t = 0;
+        F.dur = (L.state === 'walk' || L.state === 'settle') && !G.hop && L.speedNow > 0.25 ? clampN((1 - duty) / Math.max(L.freq, 0.6), 0.13, 0.42) : 0.2;
+        F.from.copy(F.plant);
+        const headPred = L.heading + L.turnSm.x * F.dur * 0.5;
+        const predX = L.x + Math.sin(headPred) * L.speedNow * F.dur;
+        const predZ = L.z + Math.cos(headPred) * L.speedNow * F.dur;
+        const to = neutralFoot(g, leg, predX, predZ, headPred, mode, o);
+        // Braking plants further ahead, accelerating plants under the body.
+        const lead = ((L.state === 'walk' || L.state === 'settle') && !G.hop ? leadBase * 0.85 : 0)
+          * (1 + clampN(-L.accelSm.x * 0.1, 0, 0.55) - clampN(L.accelSm.x * 0.05, 0, 0.3));
+        to.x += Math.sin(headPred) * lead + Math.cos(headPred) * L.turnSm.x * L.speedNow * 0.035;
+        to.z += Math.cos(headPred) * lead - Math.sin(headPred) * L.turnSm.x * L.speedNow * 0.035;
+        if (mode === 'walk') to.y = sampleGroundY(to.x, to.z);
+        F.to.copy(to);
+      }
+      if (F.stepping) {
+        F.t += dt;
+        const uu = clampN(F.t / F.dur, 0, 1);
+        F.plant.lerpVectors(F.from, F.to, smooth01(uu));
+        F.plant.y += Math.sin(Math.PI * uu) * (G.lift + 0.03) * g.scale.x
+          * (0.55 + 0.45 * clampN(L.speedNow / G.speed, 0, 1));
+        if (uu >= 1) { F.stepping = false; F.plant.copy(F.to); }
+      }
+      F.stance = !F.stepping;
+    });
+    L.support = L.feet.filter((f) => f.stance).length;
+    // Hang time: suspension when no foot is in stance (burst / bound).
+    spring(L.hang, L.state === 'walk' && legs.length && L.support === 0 ? 1 : 0, 80, 13, dt);
+    const hangY = L.hang.x * (G.bound ? 0.05 : 0.03) * g.scale.x;
+    // Surface-normal alignment from the ground gradient (partial, smoothed).
+    let slopePT = 0, slopeRT = 0;
+    if (mode === 'walk') {
+      const e = 0.35;
+      const gx = (sampleGroundY(L.x + e, L.z) - sampleGroundY(L.x - e, L.z)) / (2 * e);
+      const gz = (sampleGroundY(L.x, L.z + e) - sampleGroundY(L.x, L.z - e)) / (2 * e);
+      const sinH = Math.sin(L.heading), cosH = Math.cos(L.heading);
+      slopePT = -Math.atan(gx * sinH + gz * cosH) * 0.65;
+      slopeRT = Math.atan(gx * cosH - gz * sinH) * 0.65;
+    }
+    spring(L.slopeP, slopePT, 38, 11, dt);
+    spring(L.slopeR, slopeRT, 38, 11, dt);
+    // Additive lean layered on gait + slope.
+    spring(L.leanP, clampN(L.accelSm.x * 0.04, -0.15, 0.18) + L.crouch.x * 0.1
+      - L.hang.x * 0.06 - (L.state === 'anticip' && G.burst ? 0.08 : 0), 55, 12, dt);
+    spring(L.leanR, clampN(-L.turnSm.x * L.speedNow * 0.09, -0.26, 0.26), 55, 12, dt);
+    // Body pose: bob, weight-shift roll, bounding flex, crouch, hang.
+    const bobY = L.blend.x * Math.abs(Math.sin(ph)) * G.bob;
+    const crouchY = L.crouch.x * (G.hop ? 0.03 : 0.018) * g.scale.x;
+    g.position.set(L.x, baseYAt(mode, o, L.x, L.z) + bobY + hopY + hangY - crouchY, L.z);
+    const gaitPitch = G.bound ? L.blend.x * Math.sin(ph - 0.4) * 0.085
+      : L.blend.x * Math.sin(ph * 2) * 0.022;
+    const weightRoll = L.blend.x * Math.sin(ph) * (G.quad ? 0.035 : G.strut ? 0.09 : 0.055);
+    g.rotation.set((mode === 'cling' ? -Math.PI / 2 : 0) + gaitPitch + L.slopeP.x + L.leanP.x + hopPitch,
+      L.heading, weightRoll + L.slopeR.x + L.leanR.x, 'YXZ');
+    // Pelvis spine yaw (kinetic-chain middle link, countered by head/tail).
+    spring(L.pelvis, L.blend.x * G.spine * Math.sin(ph - 0.35) + L.turnSm.x * 0.04, 85, 14, dt);
+    detail.rotation.y = L.pelvis.x;
+    // Leg solve: world plant -> body local (inverse pose) -> detail local
+    // (inverse spine yaw + breathing) -> hip angles + stretch hitting it.
+    _e.set(g.rotation.x, g.rotation.y, g.rotation.z, 'YXZ');
+    _q.setFromEuler(_e).invert();
+    const cosD = Math.cos(L.pelvis.x), sinD = Math.sin(L.pelvis.x);
+    legs.forEach((leg, li) => {
+      const { footRest, hipRest, side, front } = legRest(leg);
+      _v.copy(L.feet[li].plant).sub(g.position).applyQuaternion(_q).divideScalar(g.scale.x);
+      const lx = _v.x * cosD - _v.z * sinD, lz = _v.x * sinD + _v.z * cosD;
+      const dx = lx - hipRest.x, dy = _v.y / breath - hipRest.y, dz = lz - hipRest.z;
+      const fx = footRest.x, fy = footRest.y, fz = footRest.z;
+      // Girdle counter-rotation yaw, compensated so the foot still lands
+      // exactly on its plant: align in the counter-yawed frame, then yaw.
+      const yawC = Math.abs(fx) > 0.9 * Math.abs(fy) ? -L.pelvis.x * 0.3
+        : G.quad ? (front > 0 ? -1 : 1) * L.pelvis.x * 0.7 : -L.pelvis.x * 0.4;
+      const cosY = Math.cos(yawC), sinY = Math.sin(yawC);
+      _v2.set(dx * cosY - dz * sinY, dy, dx * sinY + dz * cosY); // target in yaw frame
+      const syCap = Math.abs(fx) > 0.9 * Math.abs(fy) ? [0.55, 1.4] : [0.6, 1.3];
+      const sy = clampN(Math.sqrt(Math.max(_v2.lengthSq() - fx * fx - fz * fz, 0.0004))
+        / Math.abs(fy), syCap[0], syCap[1]);
+      _v3.set(fx, sy * fy, fz).normalize();
+      _q2.setFromUnitVectors(_v3, _v2.normalize()); // exact foot placement
+      _q3.setFromAxisAngle(_v3.set(0, 1, 0), yawC);
+      leg.quaternion.copy(_q3).multiply(_q2);
+      leg.scale.set(1, sy, 1);
+      leg.position.copy(hipRest);
+      leg.userData.stretch = sy;
+    });
+    // Head: stabilization + counter-rotation, spring-lagged (overlap).
+    let headPT, headYT;
+    if (L.blend.x > 0.08 || L.state === 'walk') {
+      headPT = -bobY * 2 + Math.sin(ph * 2 - 0.7) * 0.05
+        + (G.strut ? Math.sin(ph * 2 - 0.7) * 0.15 : 0)
+        + (G.headPump ? Math.max(0, Math.sin(ph * 2 - 0.7)) * 0.2 : 0)
+        + L.crouch.x * 0.25 - hopPitch * 0.6;
+      headYT = -L.blend.x * G.spine * 1.8 * Math.sin(ph - 0.7) - L.turnSm.x * 0.22;
+    } else {
+      const peckCycle = Math.sin(t * (G.peck ? 2.6 : 1.4) + i * 2.1);
+      headPT = G.peck && peckCycle > 0.55 ? (peckCycle - 0.55) * 1.7 * G.peck
+        : Math.sin(t * 1.8 + i) * 0.09;
+      headYT = Math.sin(t * 0.9 + i * 1.3) * 0.45;
+    }
+    const headPX = spring(L.headP, headPT, 75, 13, dt);
+    const headYX = spring(L.headY, headYT, 65, 12, dt);
+    heads.forEach((hd) => {
+      hd.rotation.x = headPX; hd.rotation.y = headYX;
+      hd.position.z = (hd.userData.baseZ ?? (hd.userData.baseZ = hd.position.z))
+        + (G.strut ? Math.sin(ph * 2 - 1.3) * 0.05 * L.blend.x : 0);
     });
   });
 }
+globalThis.__floraLoco = { wildlife, sampleGroundY, legRest, updateWildlife };
 
 // ---------- Zone filtering and hover ----------
 const zoneTargets = {
