@@ -1133,7 +1133,7 @@ const hoverProxies = meshes.map((m) => {
 });
 const STEP_NOTES = [
   'Flat: the original low-poly scene, untouched.',
-  'Step 1 — Real shapes: trees grown branch by branch, fronds and leaf cards instead of cones and blobs. Same species, same spots.',
+  'Step 1 — Real shapes: trees grown branch by branch; animals get sculpted anatomy, feather/fur/scale cards and layered eyes. Same species, same spots.',
   'Step 2 — Materials: cracked bark, moss climbing the trunks, leaves that let light through, textured ground.',
   'Step 3 — Sky light: whole-sky hemisphere light, softer shadows, contact shading at the bases, gradient sky.',
   'Step 4 — Mist: exponential fog plus layered trade-wind mist sheets; distance fades, scene feels bigger.',
@@ -1171,8 +1171,9 @@ function applyStep(n) {
   document.querySelectorAll('#steps button').forEach((b) =>
     b.classList.toggle('active', Number(b.dataset.step) === n));
   document.getElementById('stepNote').textContent = STEP_NOTES[n];
+  if (globalThis.__setAnimalStep) globalThis.__setAnimalStep(n);
   document.getElementById('stats').textContent =
-    `${meshes.length} models | Total triangles: ${(detailed ? detailedTris : totalTris).toLocaleString()}`;
+    `${meshes.length} models + 18 animals | Total triangles: ${((detailed ? detailedTris : totalTris) + (globalThis.__animalTris ? (detailed ? globalThis.__animalTris.detail : globalThis.__animalTris.flat) : 0)).toLocaleString()}`;
 }
 document.querySelectorAll('#steps button').forEach((btn) =>
   btn.addEventListener('click', () => applyStep(Number(btn.dataset.step))));
@@ -1180,16 +1181,182 @@ applyStep(Number(new URLSearchParams(location.search).get('step') ?? 5));
 
 // ---------- Wildlife ----------
 // Every animal faces +Z. Parts are [radius, position, stretch, color].
-const solid = (list) => mergeGeometries(list.map(([r, p, sc, c]) => blob(r, p, sc, c, 0)), false);
-const stick = (a, b, r, c) => tube([a, b], r, c, 1);
+// Detailed twins (step 1+): sculpted smooth anatomy, feather/fur/scale cards,
+// two-layer eyes, SSS-ish shader, secondary spring motion. Flat twins untouched.
+let ANIMAL_DETAIL = false, ANIMAL_KIND = 'feather', animalSeed = 7;
+const arng = () => { animalSeed = (animalSeed * 16807) % 2147483647; return animalSeed / 2147483647; };
+function apaint(geo, hexColor, jitter = 0.1) {
+  if (geo.index) geo = geo.toNonIndexed();
+  const count = geo.attributes.position.count, colors = new Float32Array(count * 3);
+  const base = new THREE.Color(hexColor), pos = geo.attributes.position;
+  for (let i = 0; i < count; i++) {
+    const shade = 1 + (Math.sin(pos.getX(i) * 31 + pos.getY(i) * 47 + pos.getZ(i) * 23) * 0.5) * jitter
+      - Math.max(0, -pos.getY(i)) * 0.08;
+    colors[i * 3] = base.r * shade; colors[i * 3 + 1] = base.g * shade; colors[i * 3 + 2] = base.b * shade;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  if (!geo.attributes.uv) geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(count * 2), 2));
+  return geo;
+}
+// Sculpted ellipsoid: subdivided sphere, noise displacement along normals,
+// rib/muscle undulation along z, seeded left/right asymmetry.
+function ablob(r, pos, scale, color) {
+  const big = r > 0.16;
+  const g = new THREE.SphereGeometry(r, big ? 16 : 10, big ? 12 : 8);
+  const p = g.attributes.position, v = new THREE.Vector3(), sd = arng() * 40;
+  for (let i = 0; i < p.count; i++) {
+    v.fromBufferAttribute(p, i);
+    const n = v.clone().normalize();
+    const noise = Math.sin(n.x * 5 + sd) * Math.sin(n.y * 4 - sd) * Math.sin(n.z * 6 + sd * 2);
+    const rib = Math.sin(n.z * 9 + sd) * 0.012 * Math.max(0, 1 - Math.abs(n.y));
+    const asym = Math.sign(n.x) * 0.014 * Math.sin(n.y * 3 + sd) * Math.abs(n.x);
+    v.addScaledVector(n, r * (noise * 0.035 + rib));
+    v.x += r * asym;
+    p.setXYZ(i, v.x, v.y, v.z);
+  }
+  g.scale(...scale); g.translate(...pos); g.computeVertexNormals();
+  return apaint(g, color);
+}
+const pendingEyes = [];
+const solid = (list) => mergeGeometries(list.map(([r, p, sc, c]) => {
+  if (ANIMAL_DETAIL && r <= 0.06 && [0x111111, 0xffd21f, 0x1fa8ff].includes(c)) {
+    pendingEyes.push({ p, r, c }); return apaint(new THREE.SphereGeometry(0.001, 3, 2), c);
+  }
+  return ANIMAL_DETAIL ? ablob(r, p, sc, c) : blob(r, p, sc, c, 0);
+}), false);
+const stick = (a, b, r, c) => ANIMAL_DETAIL
+  ? apaint(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(
+      [new THREE.Vector3(...a), new THREE.Vector3((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2 + 0.01), new THREE.Vector3(...b)]),
+      6, r, 7, false), c)
+  : tube([a, b], r, c, 1);
 const spike = (r, len, pos, rx, color) => {
-  const g = new THREE.ConeGeometry(r, len, 4);
+  const g = new THREE.ConeGeometry(r, len, ANIMAL_DETAIL ? 12 : 4);
+  if (ANIMAL_DETAIL) { // slight organic bend + taper noise
+    const p = g.attributes.position;
+    for (let i = 0; i < p.count; i++) p.setX(i, p.getX(i) + Math.sin(p.getY(i) * 6) * 0.008);
+  }
   g.rotateX(rx); g.translate(...pos);
-  return paint(g, color);
+  return ANIMAL_DETAIL ? apaint(g, color) : paint(g, color);
 };
+// Procedural feather/fur alpha texture (barbs / strands), tinted by vertex color
+function strandTexture(fur) {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const g = c.getContext('2d'); g.clearRect(0, 0, 128, 128);
+  const rng = mulberry(fur ? 41 : 17);
+  g.strokeStyle = 'rgba(255,255,255,0.95)'; g.lineCap = 'round';
+  const n = fur ? 260 : 90;
+  for (let i = 0; i < n; i++) {
+    const x = 8 + rng() * 112, sway = (rng() - 0.5) * (fur ? 26 : 14);
+    g.lineWidth = fur ? 1.6 : 3.2;
+    g.beginPath(); g.moveTo(x, 4);
+    g.quadraticCurveTo(x + sway * 0.4, 64, x + sway, 124); g.stroke();
+  }
+  if (!fur) { g.lineWidth = 5; g.beginPath(); g.moveTo(64, 2); g.lineTo(64, 126); g.stroke(); }
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+function animalShader(mat, kind) {
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = 'varying vec3 vAPos; varying vec3 vANorm;\n' + shader.vertexShader.replace(
+      '#include <begin_vertex>', '#include <begin_vertex>\n vAPos = position; vANorm = normal;');
+    shader.fragmentShader = ('varying vec3 vAPos; varying vec3 vANorm;\n'
+      + 'float ahash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453); }\n'
+      + 'float avoro(vec2 p){ vec2 i = floor(p), f = fract(p); float d = 8.0;\n'
+      + ' for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++){ vec2 g = vec2(float(x),float(y));\n'
+      + ' vec2 o = vec2(ahash(i+g), ahash(i+g+19.0)); d = min(d, length(g+o-f)); } return d; }\n')
+      + shader.fragmentShader
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        ${kind === 'scale' ? `
+        // Voronoi scale cells: darker seams, lighter plate centers
+        float cell = avoro(vAPos.xz * 26.0 + vAPos.yy * 14.0);
+        diffuseColor.rgb *= 0.72 + smoothstep(0.05, 0.55, cell) * 0.5;` : kind === 'fur' ? `
+        // fur streaks along body axis + frizz variation
+        float streak = ahash(vec2(floor(vAPos.x * 90.0), floor(vAPos.y * 90.0)));
+        diffuseColor.rgb *= 0.82 + streak * 0.36;` : kind === 'membrane' ? `
+        // membrane veining
+        float vein = smoothstep(0.92, 1.0, sin(atan(vAPos.y, abs(vAPos.x) + 0.05) * 14.0));
+        diffuseColor.rgb *= 0.85 + vein * 0.3;` : `
+        // feather barbs: fine diagonal striations
+        float barb = sin((vAPos.x + vAPos.z * 2.2) * 160.0) * 0.5 + 0.5;
+        diffuseColor.rgb *= 0.88 + barb * 0.2;`}
+        // SSS approximation: warm backlit glow on thin/edge areas
+        vec3 Vv = normalize(vViewPosition);
+        float rimA = pow(1.0 - abs(dot(normalize(vANorm), Vv)), 2.5);
+        diffuseColor.rgb += diffuseColor.rgb * vec3(0.55, 0.28, 0.14) * rimA * ${kind === 'membrane' ? '0.9' : '0.38'};`)
+      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+        roughnessFactor = ${kind === 'scale' ? '0.38 + smoothstep(0.05,0.55,avoro(vAPos.xz*26.0+vAPos.yy*14.0))*0.35'
+          : kind === 'fur' ? '0.92' : kind === 'membrane' ? '0.55' : '0.68'};`);
+  };
+  return mat;
+}
 const animalMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8, flatShading: true, side: THREE.DoubleSide });
-const mesh = (geo) => { const m = new THREE.Mesh(geo, animalMat); m.castShadow = true; return m; };
+const animalMats = {
+  feather: animalShader(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.68, side: THREE.DoubleSide }), 'feather'),
+  fur: animalShader(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92, side: THREE.DoubleSide }), 'fur'),
+  scale: animalShader(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.45, side: THREE.DoubleSide }), 'scale'),
+  membrane: animalShader(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, side: THREE.DoubleSide }), 'membrane'),
+};
+const cardMats = {
+  feather: new THREE.MeshStandardMaterial({ vertexColors: true, map: strandTexture(false), alphaTest: 0.32, roughness: 0.7, side: THREE.DoubleSide }),
+  fur: new THREE.MeshStandardMaterial({ vertexColors: true, map: strandTexture(true), alphaTest: 0.25, roughness: 0.95, side: THREE.DoubleSide }),
+};
+const mesh = (geo, mat) => {
+  const m = new THREE.Mesh(geo, mat || (ANIMAL_DETAIL ? animalMats[ANIMAL_KIND] : animalMat));
+  m.castShadow = true; return m;
+};
 const eyes = (x, y, z, r = 0.035, c = 0x111111) => [[r, [-x, y, z], [1, 1, 1], c], [r, [x, y, z], [1, 1, 1], c]];
+// Two-layer eye: concave iris w/ radial fibers + glossy cornea dome + tear-line ring
+let irisTex = null;
+function makeIrisTex() {
+  const c = document.createElement('canvas'); c.width = c.height = 64;
+  const g = c.getContext('2d'); const rng = mulberry(5);
+  g.fillStyle = '#2a1a08'; g.fillRect(0, 0, 64, 64);
+  for (let i = 0; i < 140; i++) {
+    const a = rng() * TAU;
+    g.strokeStyle = `rgba(${170 + rng() * 70},${110 + rng() * 50},30,0.8)`; g.lineWidth = 1;
+    g.beginPath(); g.moveTo(32 + Math.cos(a) * 7, 32 + Math.sin(a) * 7);
+    g.lineTo(32 + Math.cos(a) * 30, 32 + Math.sin(a) * 30); g.stroke();
+  }
+  g.fillStyle = '#050505'; g.beginPath(); g.arc(32, 32, 9, 0, TAU); g.fill();
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+const corneaMat = new THREE.MeshStandardMaterial({ color: 0xffffff, transparent: true, opacity: 0.22, roughness: 0.05, metalness: 0.1 });
+function eyeMesh(p, r, c) {
+  const g = new THREE.Group(); g.position.set(...p);
+  if (!irisTex) irisTex = makeIrisTex();
+  const irisMat = new THREE.MeshStandardMaterial({ map: irisTex, color: c === 0x111111 ? 0xffffff : c, roughness: 0.35 });
+  const iris = new THREE.Mesh(new THREE.SphereGeometry(r * 1.25, 12, 8), irisMat);
+  iris.scale.set(1, 1, 0.55); g.add(iris);
+  const cornea = new THREE.Mesh(new THREE.SphereGeometry(r * 1.38, 12, 8), corneaMat);
+  cornea.scale.set(1, 1, 0.72); cornea.position.z = r * 0.35; g.add(cornea);
+  const tear = new THREE.Mesh(new THREE.TorusGeometry(r * 1.3, r * 0.16, 6, 14),
+    new THREE.MeshStandardMaterial({ color: 0x1a120c, roughness: 0.15 }));
+  tear.position.z = r * 0.1; g.add(tear);
+  g.lookAt(p[0] * 3, p[1], p[2] + 2);
+  return g;
+}
+function drainEyes(parent) {
+  while (pendingEyes.length) { const e = pendingEyes.shift(); parent.add(eyeMesh(e.p, e.r, e.c)); }
+}
+// Feather/fur cards scattered over an ellipsoid body, pointing back (-Z), clumped + frizz
+function bodyCards(center, radii, count, color, kind = 'feather', len = 0.16) {
+  const parts = [];
+  for (let i = 0; i < count; i++) {
+    const u = arng() * TAU, w = Math.acos(2 * arng() - 1);
+    const dir = new THREE.Vector3(Math.sin(w) * Math.cos(u), Math.cos(w), Math.sin(w) * Math.sin(u));
+    if (dir.y < -0.55) continue;
+    const pos = new THREE.Vector3(center[0] + dir.x * radii[0], center[1] + dir.y * radii[1], center[2] + dir.z * radii[2]);
+    const L = len * (0.7 + arng() * 0.7) * (dir.z < 0 ? 1.25 : 0.8); // longer toward tail
+    const q = new THREE.PlaneGeometry(L * 0.55, L, 1, 2);
+    const qp = q.attributes.position;
+    for (let j = 0; j < qp.count; j++) qp.setZ(j, -Math.pow(Math.abs(qp.getY(j)) / L, 2) * L * 0.35); // cup
+    q.translate(0, -L / 2, 0);
+    const m = new THREE.Matrix4().lookAt(new THREE.Vector3(), dir, new THREE.Vector3(0, 0, -1));
+    q.applyMatrix4(m); q.rotateX(-0.9 + (arng() - 0.5) * 0.5); q.rotateZ((arng() - 0.5) * 0.6);
+    q.translate(pos.x, pos.y, pos.z);
+    parts.push(apaint(q, color, 0.22));
+  }
+  return mesh(mergeGeometries(parts, false), cardMats[kind]);
+}
 
 // Flat wing made of two triangles: inner panel and tip
 function wing(side, span, chord, sweep, color, tipColor) {
@@ -1199,6 +1366,38 @@ function wing(side, span, chord, sweep, color, tipColor) {
     return paint(g, c);
   };
   const mid = side * span * 0.5;
+  if (ANIMAL_DETAIL) {
+    const parts = [];
+    const surf = new THREE.PlaneGeometry(span, chord, 8, 3);
+    const sp = surf.attributes.position;
+    for (let i = 0; i < sp.count; i++) {
+      const x = sp.getX(i) + span / 2, t = x / span;
+      sp.setX(i, side * x);
+      sp.setY(i, Math.sin(t * Math.PI) * 0.05 - t * t * sweep * 0.35); // camber + droop
+      sp.setZ(i, sp.getY(i) * 0 + (sp.getY(i)) - t * sweep * 0.55);
+    }
+    // rebuild z from original plane y (chord) — plane XY: x=span, y=chord
+    const surf2 = new THREE.PlaneGeometry(span, chord, 8, 3);
+    const s2 = surf2.attributes.position;
+    for (let i = 0; i < s2.count; i++) {
+      const x = s2.getX(i) + span / 2, t = x / span, ch = s2.getY(i) * (1 - t * 0.55);
+      s2.setXYZ(i, side * x, Math.sin(t * Math.PI) * 0.045 - t * t * 0.06, ch - t * sweep);
+    }
+    surf2.computeVertexNormals();
+    parts.push(apaint(surf2, color, 0.14));
+    // primary feathers: fanned tapered strips along trailing edge
+    for (let i = 0; i < 8; i++) {
+      const t = 0.45 + (i / 8) * 0.55, fl = chord * (0.9 + t * 0.9);
+      const f = new THREE.PlaneGeometry(fl * 0.16, fl, 1, 2);
+      f.translate(0, -fl / 2, 0); f.rotateX(Math.PI / 2 - 0.12);
+      f.rotateY(side * (0.15 + i * 0.09));
+      f.translate(side * span * t, -0.01 - t * 0.05, -chord * 0.28 - t * sweep);
+      parts.push(apaint(f, i > 5 ? tipColor : color, 0.18));
+    }
+    const wm = mesh(mergeGeometries(parts, false),
+      ANIMAL_KIND === 'membrane' ? animalMats.membrane : cardMats.feather);
+    return wm;
+  }
   return mesh(mergeGeometries([
     tri([[0, 0, chord / 2], [mid, 0, chord * 0.6], [0, 0, -chord / 2]], color),
     tri([[mid, 0, chord * 0.6], [side * span, 0, -sweep], [0, 0, -chord / 2]], tipColor)
@@ -1224,6 +1423,18 @@ function bird({ body, head = body, beak = 0x333333, legs = 0x8a6a4a, legH = 0.25
     spike(0.1, 0.35, [0, y, -0.38], -Math.PI / 2, body)
   ];
   g.add(mesh(mergeGeometries(parts, false)));
+  if (ANIMAL_DETAIL) {
+    g.add(bodyCards([0, y, -0.02], [0.2, 0.19, 0.3], 90, body, 'feather', 0.17));
+    // tail feather fan
+    const tailParts = [];
+    for (let i = -2; i <= 2; i++) {
+      const f = new THREE.PlaneGeometry(0.07, 0.42, 1, 2);
+      f.translate(0, -0.21, 0); f.rotateX(Math.PI / 2 + 0.35); f.rotateY(i * 0.16);
+      f.translate(0, y + 0.03, -0.3); tailParts.push(apaint(f, body, 0.16));
+    }
+    const tail = mesh(mergeGeometries(tailParts, false), cardMats.feather);
+    g.add(tail); g.userData.spring = [tail];
+  }
   const headGroup = new THREE.Group();
   headGroup.position.set(0, y + 0.15, 0.2);
   headGroup.add(mesh(mergeGeometries([
@@ -1231,6 +1442,7 @@ function bird({ body, head = body, beak = 0x333333, legs = 0x8a6a4a, legH = 0.25
     spike(0.04, beakLen, [0, 0.05, 0.16 + beakLen / 2], Math.PI / 2, beak),
     ...extra
   ], false)));
+  if (ANIMAL_DETAIL) drainEyes(headGroup);
   g.add(headGroup);
   g.userData.head = headGroup;
   return g;
@@ -1325,6 +1537,19 @@ function puaa() {
     spike(0.17, 0.4, [0, -0.06, 0.55], Math.PI / 2, 0x4a3830),
     blob(0.09, [0, -0.06, 0.72], [1, 1, 0.35], 0x8a6a60, 0)
   ], false)));
+  if (ANIMAL_DETAIL) {
+    drainEyes(head);
+    g.add(bodyCards([0, 0.68, -0.05], [0.42, 0.42, 0.68], 150, 0x3a2a20, 'fur', 0.2));
+    for (let i = 0; i < 3; i++) { // muzzle wrinkles
+      const ring = new THREE.TorusGeometry(0.13 - i * 0.015, 0.018, 6, 14);
+      ring.translate(0, -0.06, 0.52 + i * 0.07);
+      head.add(mesh(apaint(ring, 0x241a15)));
+    }
+    const tail = mesh(apaint(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(
+      [new THREE.Vector3(0, 0.8, -0.68), new THREE.Vector3(0.06, 0.95, -0.85),
+       new THREE.Vector3(-0.05, 1.05, -0.8), new THREE.Vector3(0.03, 1.0, -0.68)]), 12, 0.025, 6), 0x2e221c));
+    g.add(tail); g.userData.spring = [tail];
+  }
   g.add(head); g.userData.head = head;
   return g;
 }
@@ -1335,6 +1560,11 @@ function mongoose() {
     spike(0.1, 0.8, [0, 0.27, -0.75], -Math.PI / 2, 0x8f6c32)];
   [[-0.1, 0.25], [0.1, 0.25], [-0.1, -0.25], [0.1, -0.25]].forEach(([x, z]) => parts.push(stick([x, 0.2, z], [x, 0, z], 0.035, 0x6b4f24)));
   g.add(mesh(mergeGeometries(parts, false)));
+  if (ANIMAL_DETAIL) {
+    drainEyes(g);
+    g.add(bodyCards([0, 0.26, -0.05], [0.14, 0.14, 0.42], 130, 0xb08a44, 'fur', 0.15));
+    g.add(bodyCards([0, 0.27, -0.72], [0.09, 0.09, 0.4], 70, 0x9a7438, 'fur', 0.17)); // bushy tail
+  }
   return g;
 }
 function gecko() {
@@ -1358,14 +1588,38 @@ scene.add(cove);
 
 // name, builder, zone, scale, motion, settings
 const wildlife = [];
+const KIND_BY_NAME = (n) => /Pua|Mongoose|Bat/.test(n) ? (/Bat/.test(n) ? 'membrane' : 'fur')
+  : /Honu|Gecko/.test(n) ? 'scale' : 'feather';
+let animalFlatTris = 0, animalDetailTris = 0;
 function place(name, make, zone, scale, mode, o) {
-  const g = make();
+  ANIMAL_DETAIL = false; pendingEyes.length = 0;
+  const flat = make();
+  ANIMAL_DETAIL = true; ANIMAL_KIND = KIND_BY_NAME(name); animalSeed = 100 + wildlife.length * 37;
+  pendingEyes.length = 0;
+  const detail = make();
+  drainEyes(detail); // body-coordinate eyes (flyers, honu, gecko)
+  ANIMAL_DETAIL = false;
+  const g = new THREE.Group();
+  g.add(flat); g.add(detail);
   g.scale.setScalar(scale);
-  let tris = 0;
-  g.traverse((c) => { if (c.isMesh) tris += c.geometry.attributes.position.count / 3; });
-  Object.assign(g.userData, { name, zone, tris: Math.round(tris), mode, o });
+  const countTris = (root) => { let t = 0; root.traverse((c) => { if (c.isMesh) t += (c.geometry.index ? c.geometry.index.count : c.geometry.attributes.position.count) / 3; }); return Math.round(t); };
+  const flatTris = countTris(flat), detailTris = countTris(detail);
+  animalFlatTris += flatTris; animalDetailTris += detailTris;
+  Object.assign(g.userData, { name, zone, tris: detailTris, flatTris, detailTris, mode, o,
+    twins: [flat, detail],
+    wings: [...(flat.userData.wings || []), ...(detail.userData.wings || [])],
+    heads: [flat.userData.head, detail.userData.head].filter(Boolean),
+    spring: detail.userData.spring || [], springV: 0, springX: 0 });
   scene.add(g); wildlife.push(g);
 }
+globalThis.__animalTris = { get flat() { return animalFlatTris; }, get detail() { return animalDetailTris; } };
+globalThis.__setAnimalStep = (n) => {
+  wildlife.forEach((g) => {
+    g.userData.twins[0].visible = n < 1;
+    g.userData.twins[1].visible = n >= 1;
+    g.userData.tris = n >= 1 ? g.userData.detailTris : g.userData.flatTris;
+  });
+};
 // Flight loops: center x, height, center z, radius, speed, flap rate, flap size
 place('ʻIwa (Great Frigatebird)', iwa, 'ridge', 1.1, 'fly', [-3, 16, -6, 12, 0.18, 2, 0.2]);
 place('Koaʻe Kea (White-tailed Tropicbird)', koae, 'ridge', 1.1, 'fly', [7, 13, -9, 6, 0.35, 6, 0.45]);
@@ -1387,9 +1641,22 @@ place('Puaʻa (Feral Pig)', puaa, 'gulch', 1.2, 'walk', [-5, -0.5, 1.5, 0.4]);
 place('Small Indian Mongoose', mongoose, 'valley', 1.4, 'walk', [5, 6.8, 4, 1.6]);
 place('Gold Dust Day Gecko', gecko, 'valley', 1.8, 'cling', [-5.5, 1.8, 3.42]);
 
+applyStep(currentStep); // refresh stats + animal twin visibility now wildlife exists
 function updateWildlife(t) {
   wildlife.forEach((g, i) => {
-    const { mode, o, wings, head } = g.userData;
+    // breathing + spring-lag secondary motion (tails) on detailed twin
+    const detail = g.userData.twins[1];
+    if (detail.visible) {
+      const br = 1 + Math.sin(t * 2.2 + i * 1.7) * 0.012;
+      detail.scale.set(1, br, 1);
+      const target = Math.sin(t * 3.1 + i * 2.3) * 0.18 - (g.userData.lastY !== undefined ? (g.rotation.y - g.userData.lastY) * 2.2 : 0);
+      g.userData.springV += (target - g.userData.springX) * 0.08;
+      g.userData.springV *= 0.82;
+      g.userData.springX += g.userData.springV;
+      g.userData.spring.forEach((s) => { s.rotation.y = g.userData.springX; s.rotation.x = Math.sin(t * 4.3 + i) * 0.05; });
+    }
+    g.userData.lastY = g.rotation.y;
+    const { mode, o, wings, heads } = g.userData;
     if (mode === 'fly') {
       const [cx, h, cz, r, speed, rate, size] = o;
       const a = t * speed + i;
@@ -1417,7 +1684,7 @@ function updateWildlife(t) {
       const bob = moving ? Math.abs(Math.sin(t * 10)) * 0.05 : 0;
       g.position.set(px, (mode === 'wade' ? coveY - 0.15 : sampleGroundY(px, z)) + bob, z);
       g.rotation.y = Math.cos(phase) >= 0 ? Math.PI / 2 : -Math.PI / 2;
-      if (head) head.rotation.x = moving ? 0 : Math.max(0, Math.sin(t * 5 + i)) * 0.8;
+      heads.forEach((h) => { h.rotation.x = moving ? Math.sin(t * 6 + i) * 0.08 : Math.max(0, Math.sin(t * 5 + i)) * 0.8; });
     }
   });
 }
