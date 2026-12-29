@@ -656,6 +656,8 @@ renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, window.innerWidth < 700 ? 1.5 : 1.75));
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.autoUpdate = false; // refreshed every other frame in animate()
+renderer.shadowMap.needsUpdate = true;
 document.body.appendChild(renderer.domElement);
 
 const controls = new OrbitControls(camera, renderer.domElement);
@@ -1212,7 +1214,10 @@ const STEP_NOTES = [
   'Final — inferred finishers (not from the reel): stronger wind sway, drifting pollen, ACES filmic grade + vignette.',
 ];
 let currentStep = 5;
+let prevStep = null; // perf: only program-defining crossings invalidate materials
+const MIST_COL = new THREE.Color(0xd7e6de), CLEAR_COL = new THREE.Color(0x9ec4d1);
 function applyStep(n) {
+  const prev = prevStep; prevStep = n;
   currentStep = n;
   const detailed = n >= 1;
   meshes.forEach((m) => {
@@ -1222,17 +1227,19 @@ function applyStep(n) {
   });
   matUniforms.uMat.value = n >= 2 ? 1 : 0;
   matUniforms.uSwayAmp.value = n >= 5 ? 0.13 : 0.05;
-  groundMat.map = n >= 2 ? groundTex : null;
-  ground.geometry.attributes.color.array.set(n >= 2 ? groundBiomeColors : groundBaseColors);
-  ground.geometry.attributes.color.needsUpdate = true;
-  groundMat.needsUpdate = true;
+  if (prev === null || (prev >= 2) !== (n >= 2)) { // map toggle = new ground program + colors
+    groundMat.map = n >= 2 ? groundTex : null;
+    ground.geometry.attributes.color.array.set(n >= 2 ? groundBiomeColors : groundBaseColors);
+    ground.geometry.attributes.color.needsUpdate = true;
+    groundMat.needsUpdate = true;
+  }
   hemi.intensity = n >= 3 ? 1.45 : 1.05;
   dirLight.intensity = n >= 3 ? 1.55 : 1.85;
   dirLight.shadow.radius = n >= 3 ? 6 : 1;
   sky.visible = n >= 3;
   sky.material.uniforms.uMist.value = n >= 4 ? 1 : 0;
   contactGroup.visible = n >= 3;
-  const mistCol = new THREE.Color(n >= 4 ? 0xd7e6de : 0x9ec4d1);
+  const mistCol = n >= 4 ? MIST_COL : CLEAR_COL;
   scene.background = mistCol;
   scene.fog.color.copy(mistCol);
   scene.fog.density = n >= 4 ? 0.0145 : 0.011;
@@ -1241,7 +1248,11 @@ function applyStep(n) {
   renderer.toneMapping = n >= 5 ? THREE.ACESFilmicToneMapping : THREE.NoToneMapping;
   renderer.toneMappingExposure = 1.12;
   document.getElementById('vignette').style.opacity = n >= 5 ? 1 : 0;
-  scene.traverse((o) => { if (o.material) o.material.needsUpdate = true; });
+  // Tone mapping is baked into every program: only crossing the Final
+  // boundary needs a scene-wide needsUpdate. Other switches are uniform /
+  // visibility / geometry swaps against already-compiled programs.
+  if (prev === null || (prev >= 5) !== (n >= 5))
+    scene.traverse((o) => { if (o.material) o.material.needsUpdate = true; });
   document.querySelectorAll('#steps button').forEach((b) =>
     b.classList.toggle('active', Number(b.dataset.step) === n));
   document.getElementById('stepNote').textContent = STEP_NOTES[n];
@@ -1801,6 +1812,20 @@ place('Puaʻa (Feral Pig)', puaa, 'gulch', 1.2, 'walk', [-5, -0.5, 1.5, 0.4]);
 place('Small Indian Mongoose', mongoose, 'valley', 1.4, 'walk', [5, 6.8, 4, 1.6]);
 place('Gold Dust Day Gecko', gecko, 'valley', 1.8, 'cling', [-5.5, 1.8, 3.42]);
 
+// Animal hover proxies: one box per animal instead of raycasting every
+// detailed submesh (body/cards/eyes/legs) each check. Invisible children
+// still raycast when listed explicitly; they ride the group's transform.
+const animalProxies = wildlife.map((g) => {
+  const bb = new THREE.Box3().setFromObject(g.userData.twins[1]);
+  const size = bb.getSize(new THREE.Vector3()).divideScalar(g.scale.x);
+  const center = bb.getCenter(new THREE.Vector3()).divideScalar(g.scale.x);
+  const proxy = new THREE.Mesh(new THREE.BoxGeometry(
+    Math.max(size.x, 0.4), Math.max(size.y, 0.4), Math.max(size.z, 0.4)));
+  proxy.position.copy(center); proxy.visible = false;
+  proxy.userData.ref = g; g.add(proxy);
+  return proxy;
+});
+
 applyStep(currentStep); // refresh stats + animal twin visibility now wildlife exists
 
 // ---------- Seed shuffle wiring ----------
@@ -2038,19 +2063,49 @@ controls.addEventListener('start', () => { isTransitioning = false; });
 const raycaster = new THREE.Raycaster();
 const pointer = new THREE.Vector2(-99, -99);
 const tooltip = document.getElementById('tooltip');
-
+// Hover raycast is throttled: at most ~30Hz while the pointer moves, ~8Hz
+// when still (animals wander under a stationary cursor), never with no
+// pointer. Targets array is pooled and refilled in place.
+let pointerActive = false, pointerDirty = false, lastHoverMs = 0, lastTip = '';
+const hoverTargets = [];
 function updatePointer(e) {
   pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
   pointer.y = -(e.clientY / window.innerHeight) * 2 + 1;
+  pointerActive = true; pointerDirty = true;
 }
 window.addEventListener('pointermove', updatePointer);
 window.addEventListener('pointerdown', updatePointer); // tap to inspect on iPad
+window.addEventListener('pointerleave', () => { pointerActive = false; });
+function updateHover(nowMs) {
+  if (!pointerActive) {
+    if (lastTip !== '') { lastTip = ''; tooltip.textContent = 'Hover over a plant or animal to inspect'; document.body.style.cursor = 'default'; }
+    return;
+  }
+  const since = nowMs - lastHoverMs;
+  if (since < (pointerDirty ? 33 : 120)) return;
+  lastHoverMs = nowMs; pointerDirty = false;
+  raycaster.setFromCamera(pointer, camera);
+  hoverTargets.length = 0;
+  for (const p of hoverProxies) if (p.userData.ref.visible) hoverTargets.push(p);
+  for (const p of animalProxies) if (p.userData.ref.visible) hoverTargets.push(p);
+  const hits = raycaster.intersectObjects(hoverTargets, false);
+  let tip = 'Hover over a plant or animal to inspect';
+  if (hits.length > 0) {
+    const hit = hits[0].object.userData.ref;
+    tip = `${hit.userData.name}  •  Zone: ${hit.userData.zone.toUpperCase()}  •  ${hit.userData.tris} triangles`;
+  }
+  if (tip !== lastTip) {
+    lastTip = tip; tooltip.textContent = tip;
+    document.body.style.cursor = hits.length > 0 ? 'pointer' : 'default';
+  }
+}
 window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
 });
 
+let frameCount = 0;
 function animate() {
   requestAnimationFrame(animate);
   if (isTransitioning) {
@@ -2063,23 +2118,68 @@ function animate() {
   if (mistGroup.visible) mistGroup.children.forEach((m, i) => { m.position.x = Math.sin(windTime.value * 0.07 + i * 1.7) * 2.2; });
   updateWildlife(windTime.value);
   controls.update();
-  raycaster.setFromCamera(pointer, camera);
-  const targets = [...hoverProxies.filter((p) => p.userData.ref.visible), ...wildlife.filter((m) => m.visible)];
-  const hits = raycaster.intersectObjects(targets, true);
-  if (hits.length > 0) {
-    let hit = hits[0].object;
-    if (hit.userData.ref) hit = hit.userData.ref;
-    while (!hit.userData.name) hit = hit.parent;
-    const { name, zone, tris } = hit.userData;
-    tooltip.textContent = `${name}  •  Zone: ${zone.toUpperCase()}  •  ${tris} triangles`;
-    document.body.style.cursor = 'pointer';
-  } else {
-    tooltip.textContent = 'Hover over a plant or animal to inspect';
-    document.body.style.cursor = 'default';
-  }
+  updateHover(performance.now());
+  // Half-rate shadow map: casters are mostly static plants (sway is
+  // vertex-shader only, absent from the depth pass); animal shadows at
+  // 30Hz are indistinguishable and the 2048 map is the priciest pass.
+  if ((frameCount++ & 1) === 0) renderer.shadowMap.needsUpdate = true;
   renderer.render(scene, camera);
 }
 animate();
+
+// ---------- Step-switch warm-up (perf) ----------
+// First visit to each step used to compile shader variants + upload
+// geometry/textures inside the click's frame (the switch hitch). Warm
+// every program-defining combo once, one per idle slice after load:
+// renderer.compile() caches programs for the flipped state without
+// drawing, and an 8x8 render-target pass uploads geometry/textures and
+// depth programs. Nothing is presented between flip and restore (single
+// synchronous slice), so the user never sees the intermediate states.
+(function warmSteps() {
+  const pill = document.createElement('div');
+  pill.textContent = 'Warming shaders…';
+  pill.style.cssText = 'position:fixed;top:calc(10px + env(safe-area-inset-top,0px));left:50%;transform:translateX(-50%);z-index:9998;background:rgba(15,23,19,.85);color:#cfd9d2;font-size:11px;padding:5px 12px;border-radius:999px;border:1px solid rgba(255,255,255,.16);pointer-events:none';
+  document.body.appendChild(pill);
+  const startStep = currentStep;
+  const rt = new THREE.WebGLRenderTarget(8, 8);
+  // [toneMapping, groundMap, plantMaterial] — the only combos steps produce
+  const combos = [
+    [THREE.NoToneMapping, null, foliageMat],       // Flat
+    [THREE.NoToneMapping, groundTex, detailedMat], // Materials..Mist
+    [THREE.ACESFilmicToneMapping, groundTex, detailedMat], // Final
+  ];
+  let i = 0;
+  const idle = window.requestIdleCallback
+    ? (fn) => requestIdleCallback(fn, { timeout: 1500 })
+    : (fn) => setTimeout(fn, 60);
+  function finish() {
+    scene.traverse((o) => { o.frustumCulled = true; });
+    prevStep = null; // force full restore: warm flipped map/tone/materials
+    applyStep(currentStep); // restore exact step state (materials/layers/twins)
+    applyFilter();
+    renderer.compile(scene, camera); // reset currentProgram to restored variant (cache hits)
+    renderer.shadowMap.needsUpdate = true;
+    rt.dispose(); pill.remove();
+    globalThis.__floraWarmed = true;
+  }
+  function slice() {
+    if (currentStep !== startStep || i >= combos.length) return finish();
+    const [tone, map, plantMat] = combos[i++];
+    renderer.toneMapping = tone;
+    groundMat.map = map;
+    meshes.forEach((m) => { m.material = plantMat; m.geometry = plantMat === detailedMat ? m.userData.detailedGeo : m.userData.flatGeo; });
+    sky.visible = contactGroup.visible = mistGroup.visible = pollen.visible = true;
+    wildlife.forEach((g) => { g.userData.twins[0].visible = true; g.userData.twins[1].visible = true; });
+    scene.traverse((o) => { o.frustumCulled = false; });
+    renderer.compile(scene, camera);
+    renderer.setRenderTarget(rt);
+    renderer.shadowMap.needsUpdate = true;
+    renderer.render(scene, camera);
+    renderer.setRenderTarget(null);
+    idle(slice);
+  }
+  idle(slice);
+})();
 </script>
 
 <style id="open-ui">
