@@ -46,6 +46,8 @@
     <button data-zone="lowland">Lowland Giants</button>
     <button data-zone="water">Water Life</button>
     <button class="active" id="wildToggle">Wildlife: on</button>
+    <button id="seedShuffle" title="Re-grow every specimen from a new seed (same species, same spots)">Shuffle seed</button>
+    <button id="seedLabel" title="Current seed — shareable via ?seed=N in the URL">Seed 1</button>
   </div>
 </div>
 <div id="stats">Total triangles: --</div>
@@ -68,6 +70,20 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 const TAU = Math.PI * 2;
 
+// ---------- Seed shuffle ----------
+// Default seed 1 reproduces the original detailed build exactly (same
+// per-specimen RNG streams); any other seed re-grows branch structure,
+// tint and asymmetry for plants + animals. Species/positions/steps/
+// hover/camera are untouched. Flat twins are seed-independent.
+const DEFAULT_SEED = 1;
+const seedParam = parseInt(new URLSearchParams(location.search).get('seed'), 10);
+let currentSeed = Number.isFinite(seedParam) && seedParam >= 0 ? seedParam : DEFAULT_SEED;
+let lastRebuildMs = null;
+// paint() jitter draws from this stream so a seed is fully deterministic.
+// Flat/ground builds use a fixed stream: identical for every seed.
+let paintRng = null; // set below once mulberry exists (hoisted fn, safe here)
+paintRng = mulberry(20261228);
+
 // ---------- Shared helpers ----------
 function paint(geometry, hexColor, jitter = 0.04) {
   const geo = geometry.index ? geometry.toNonIndexed() : geometry;
@@ -76,7 +92,7 @@ function paint(geometry, hexColor, jitter = 0.04) {
   const base = new THREE.Color(hexColor);
   const temp = new THREE.Color();
   for (let i = 0; i < count; i += 3) {
-    temp.copy(base).multiplyScalar(1 + (Math.random() - 0.5) * jitter);
+    temp.copy(base).multiplyScalar(1 + (paintRng() - 0.5) * jitter);
     for (let v = 0; v < 3; v++) {
       colors[(i + v) * 3] = temp.r;
       colors[(i + v) * 3 + 1] = temp.g;
@@ -675,6 +691,32 @@ for (let i = 0; i < posAttr.count; i++) {
 }
 const groundMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, flatShading: true });
 const ground = new THREE.Mesh(paint(groundGeo, 0x4e6b3b, 0.08), groundMat);
+// Biome tint zones: ground palette drifts ridge -> gulch -> valley ->
+// lowland (cool blue-green up high, warm dry green down low), with a
+// sandy coastal blend around the cove. Stored as a second color set so
+// Flat / Real-shapes keep the original ground; swapped in at Materials+.
+const groundBaseColors = ground.geometry.attributes.color.array.slice();
+const groundBiomeColors = (() => {
+  const pos = ground.geometry.attributes.position;
+  const out = groundBaseColors.slice();
+  const stops = [ // [z, r, g, b] multipliers, back (ridge) to front (lowland)
+    [-17, 0.90, 1.00, 1.10], [-7.5, 0.88, 1.06, 0.94], [-0.5, 1.00, 1.05, 0.90],
+    [6.5, 1.06, 1.03, 0.86], [17, 1.12, 1.02, 0.80],
+  ];
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), z = pos.getZ(i);
+    let a = stops[0], b = stops[stops.length - 1];
+    for (let k = 0; k < stops.length - 1; k++)
+      if (z >= stops[k][0] && z <= stops[k + 1][0]) { a = stops[k]; b = stops[k + 1]; break; }
+    const t = THREE.MathUtils.clamp((z - a[0]) / Math.max(0.001, b[0] - a[0]), 0, 1);
+    const sm = t * t * (3 - 2 * t);
+    let r = a[1] + (b[1] - a[1]) * sm, g = a[2] + (b[2] - a[2]) * sm, bl = a[3] + (b[3] - a[3]) * sm;
+    const coast = THREE.MathUtils.clamp(1 - Math.hypot(x + 18, z + 1.5) / 7.5, 0, 1); // cove at (-18,-1.5)
+    r += coast * 0.16; g += coast * 0.08; bl -= coast * 0.10;
+    out[i * 3] *= r; out[i * 3 + 1] *= g; out[i * 3 + 2] *= bl;
+  }
+  return out;
+})();
 ground.receiveShadow = true;
 scene.add(ground);
 
@@ -985,10 +1027,10 @@ const matUniforms = { uTime: windTime, uMat: { value: 0 }, uSwayAmp: { value: 0.
 const detailedMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, metalness: 0.0, side: THREE.DoubleSide, alphaTest: 0.42 });
 detailedMat.onBeforeCompile = (shader) => {
   Object.assign(shader.uniforms, matUniforms);
-  shader.vertexShader = 'uniform float uTime; uniform float uSwayAmp;\nattribute float sway;\nattribute float kind;\nvarying float vKind;\nvarying vec3 vLocal;\nvarying vec2 vUv2;\nvarying vec3 vNorm;\n' +
+  shader.vertexShader = 'uniform float uTime; uniform float uSwayAmp;\nattribute float sway;\nattribute float kind;\nattribute vec3 biome;\nvarying float vKind;\nvarying vec3 vLocal;\nvarying vec2 vUv2;\nvarying vec3 vNorm;\nvarying vec3 vBiome;\n' +
     shader.vertexShader.replace('#include <begin_vertex>',
     `#include <begin_vertex>
-     vKind = kind; vLocal = position; vUv2 = uv; vNorm = normal;
+     vKind = kind; vLocal = position; vUv2 = uv; vNorm = normal; vBiome = biome;
      // layered wind: slow gust + branch sway + leaf flutter, masked by sway weight (trunk rooted)
      float gust2 = sin(uTime * 1.1 + modelMatrix[3].x * 0.35 + position.z * 0.6)
        + 0.55 * sin(uTime * 2.3 + position.x * 1.4 + position.y)
@@ -996,11 +1038,15 @@ detailedMat.onBeforeCompile = (shader) => {
      transformed.x += gust2 * sway * uSwayAmp;
      transformed.z += gust2 * sway * uSwayAmp * 0.45;
      transformed.y += gust2 * sway * uSwayAmp * 0.18;`);
-  shader.fragmentShader = 'uniform float uMat;\nuniform sampler2D uLeafTex;\nvarying float vKind;\nvarying vec3 vLocal;\nvarying vec2 vUv2;\nvarying vec3 vNorm;\n' +
+  shader.fragmentShader = 'uniform float uMat;\nuniform sampler2D uLeafTex;\nvarying float vKind;\nvarying vec3 vLocal;\nvarying vec2 vUv2;\nvarying vec3 vNorm;\nvarying vec3 vBiome;\n' +
     'float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }\n' +
     shader.fragmentShader
     .replace('#include <color_fragment>', `#include <color_fragment>
      if (uMat > 0.5) {
+       // Biome tint zone (per-specimen attribute): full strength on
+       // foliage, gentler on bark/blossom so species colors still read.
+       float biomeK = vKind < 0.5 ? 0.35 : (vKind < 1.5 || vKind > 2.5 ? 1.0 : 0.5);
+       diffuseColor.rgb *= mix(vec3(1.0), vBiome, biomeK);
        if (vKind < 0.5) { // bark: triplanar cracked plates (no stretch on twisted branches) + moss
          vec3 bw = pow(abs(normalize(vNorm)), vec3(4.0)); bw /= (bw.x + bw.y + bw.z);
          float cX = hash12(floor(vLocal.zy * vec2(16.0, 7.0)));
@@ -1030,18 +1076,44 @@ detailedMat.onBeforeCompile = (shader) => {
 };
 
 // Build detailed twin for every specimen; keep the original for Flat.
+// Biome tint per zone (multipliers): ridge cool/blue-green, gulch deep
+// saturated, valley warm lush, lowland sun-warmed yellow-green.
+const BIOME_TINT = {
+  ridge: [0.92, 1.00, 1.09], gulch: [0.88, 1.07, 0.93],
+  valley: [1.02, 1.05, 0.89], lowland: [1.09, 1.04, 0.84], water: [0.94, 1.03, 1.06],
+};
 let detailedTris = 0;
-meshes.forEach((mesh, i) => {
-  const parts = [];
-  detailedBuilders[i](parts, mulberry(1234 + i * 777));
-  const geo = mergeGeometries(parts, false);
-  bakeShade(geo); addSway(geo);
-  mesh.userData.flatGeo = mesh.geometry;
-  mesh.userData.detailedGeo = geo;
-  mesh.userData.flatTris = mesh.userData.tris;
-  mesh.userData.detailedTris = Math.round(geo.attributes.position.count / 3);
-  detailedTris += mesh.userData.detailedTris;
-});
+function buildDetailedPlants(seed) {
+  branchSeed = 0; // branch bends replay identically for the default seed
+  paintRng = mulberry((0x5EED + Math.imul(seed - DEFAULT_SEED, 0x9E3779B1)) >>> 0);
+  detailedTris = 0;
+  meshes.forEach((mesh, i) => {
+    const parts = [];
+    // Seed 1 = original stream (1234 + i*777); other seeds xor-scramble it.
+    const stream = (1234 + i * 777) ^ Math.imul(seed - DEFAULT_SEED, 0x9E3779B1);
+    detailedBuilders[i](parts, mulberry(stream >>> 0));
+    const geo = mergeGeometries(parts, false);
+    if (seed !== DEFAULT_SEED) {
+      // Specimen variation: slight turn, asymmetric scale, individual tint.
+      const vr = mulberry((stream ^ 0xA53A9D01) >>> 0);
+      geo.rotateY((vr() - 0.5) * 1.2);
+      geo.scale(0.95 + vr() * 0.1, 0.94 + vr() * 0.12, 0.95 + vr() * 0.1);
+      const col = geo.attributes.color, tr = 0.94 + vr() * 0.12, tg = 0.95 + vr() * 0.1, tb = 0.94 + vr() * 0.12;
+      for (let v = 0; v < col.count; v++) col.setXYZ(v, col.getX(v) * tr, col.getY(v) * tg, col.getZ(v) * tb);
+    }
+    bakeShade(geo); addSway(geo);
+    const tint = BIOME_TINT[mesh.userData.zone] || [1, 1, 1];
+    const n = geo.attributes.position.count, biome = new Float32Array(n * 3);
+    for (let v = 0; v < n; v++) { biome[v * 3] = tint[0]; biome[v * 3 + 1] = tint[1]; biome[v * 3 + 2] = tint[2]; }
+    geo.setAttribute('biome', new THREE.BufferAttribute(biome, 3));
+    if (!mesh.userData.flatGeo) { mesh.userData.flatGeo = mesh.geometry; mesh.userData.flatTris = mesh.userData.tris; }
+    if (mesh.userData.detailedGeo) mesh.userData.detailedGeo.dispose();
+    mesh.userData.detailedGeo = geo;
+    mesh.userData.detailedTris = Math.round(geo.attributes.position.count / 3);
+    detailedTris += mesh.userData.detailedTris;
+  });
+}
+buildDetailedPlants(currentSeed);
 
 // Procedural ground texture (step 2+)
 function groundTexture() {
@@ -1151,6 +1223,8 @@ function applyStep(n) {
   matUniforms.uMat.value = n >= 2 ? 1 : 0;
   matUniforms.uSwayAmp.value = n >= 5 ? 0.13 : 0.05;
   groundMat.map = n >= 2 ? groundTex : null;
+  ground.geometry.attributes.color.array.set(n >= 2 ? groundBiomeColors : groundBaseColors);
+  ground.geometry.attributes.color.needsUpdate = true;
   groundMat.needsUpdate = true;
   hemi.intensity = n >= 3 ? 1.45 : 1.05;
   dirLight.intensity = n >= 3 ? 1.55 : 1.85;
@@ -1173,7 +1247,7 @@ function applyStep(n) {
   document.getElementById('stepNote').textContent = STEP_NOTES[n];
   if (globalThis.__setAnimalStep) globalThis.__setAnimalStep(n);
   document.getElementById('stats').textContent =
-    `${meshes.length} models + 18 animals | Total triangles: ${((detailed ? detailedTris : totalTris) + (globalThis.__animalTris ? (detailed ? globalThis.__animalTris.detail : globalThis.__animalTris.flat) : 0)).toLocaleString()}`;
+    `${meshes.length} models + 18 animals | Seed ${currentSeed}${lastRebuildMs !== null ? ` (rebuilt ${Math.round(lastRebuildMs)}ms)` : ''} | Total triangles: ${((detailed ? detailedTris : totalTris) + (globalThis.__animalTris ? (detailed ? globalThis.__animalTris.detail : globalThis.__animalTris.flat) : 0)).toLocaleString()}`;
 }
 document.querySelectorAll('#steps button').forEach((btn) =>
   btn.addEventListener('click', () => applyStep(Number(btn.dataset.step))));
@@ -1591,26 +1665,65 @@ const wildlife = [];
 const KIND_BY_NAME = (n) => /Pua|Mongoose|Bat/.test(n) ? (/Bat/.test(n) ? 'membrane' : 'fur')
   : /Honu|Gecko/.test(n) ? 'scale' : 'feather';
 let animalFlatTris = 0, animalDetailTris = 0;
-function place(name, make, zone, scale, mode, o) {
-  ANIMAL_DETAIL = false; pendingEyes.length = 0;
-  const flat = make();
-  ANIMAL_DETAIL = true; ANIMAL_KIND = KIND_BY_NAME(name); animalSeed = 100 + wildlife.length * 37;
+const countTris = (root) => { let t = 0; root.traverse((c) => { if (c.isMesh) t += (c.geometry.index ? c.geometry.index.count : c.geometry.attributes.position.count) / 3; }); return Math.round(t); };
+// Detailed twin from seed: seed 1 = original animalSeed stream; other
+// seeds shift the LCG phase (new asymmetry + feather/fur card scatter)
+// and add a slight individual tint. Flat twin never changes.
+function buildAnimalDetail(g, seed) {
+  const { name, make, idx } = g.userData;
+  ANIMAL_DETAIL = true; ANIMAL_KIND = KIND_BY_NAME(name);
+  const base = 100 + idx * 37;
+  animalSeed = ((base - 1 + Math.imul(seed - DEFAULT_SEED, 1000003)) % 2147483646 + 2147483646) % 2147483646 + 1;
+  paintRng = mulberry((0xA111A1 + idx * 131 + Math.imul(seed - DEFAULT_SEED, 0x85EBCA6B)) >>> 0);
   pendingEyes.length = 0;
   const detail = make();
   drainEyes(detail); // body-coordinate eyes (flyers, honu, gecko)
   ANIMAL_DETAIL = false;
+  if (seed !== DEFAULT_SEED) {
+    const vr = mulberry((Math.imul(seed, 0x27D4EB2F) ^ (idx * 0x9E3779B1)) >>> 0);
+    const tr = 0.96 + vr() * 0.08, tg = 0.96 + vr() * 0.08, tb = 0.96 + vr() * 0.08;
+    detail.traverse((c) => {
+      const col = c.isMesh && c.geometry.attributes.color;
+      if (col) for (let v = 0; v < col.count; v++) col.setXYZ(v, col.getX(v) * tr, col.getY(v) * tg, col.getZ(v) * tb);
+    });
+  }
+  return detail;
+}
+function place(name, make, zone, scale, mode, o) {
+  const idx = wildlife.length;
+  ANIMAL_DETAIL = false; pendingEyes.length = 0;
+  paintRng = mulberry(0xF1A7 + idx * 977); // flat twin: same for every seed
+  const flat = make();
   const g = new THREE.Group();
+  g.userData = { name, zone, mode, o, make, idx };
+  const detail = buildAnimalDetail(g, currentSeed);
   g.add(flat); g.add(detail);
   g.scale.setScalar(scale);
-  const countTris = (root) => { let t = 0; root.traverse((c) => { if (c.isMesh) t += (c.geometry.index ? c.geometry.index.count : c.geometry.attributes.position.count) / 3; }); return Math.round(t); };
   const flatTris = countTris(flat), detailTris = countTris(detail);
   animalFlatTris += flatTris; animalDetailTris += detailTris;
-  Object.assign(g.userData, { name, zone, tris: detailTris, flatTris, detailTris, mode, o,
+  Object.assign(g.userData, { tris: detailTris, flatTris, detailTris,
     twins: [flat, detail],
     wings: [...(flat.userData.wings || []), ...(detail.userData.wings || [])],
     heads: [flat.userData.head, detail.userData.head].filter(Boolean),
     spring: detail.userData.spring || [], springV: 0, springX: 0 });
   scene.add(g); wildlife.push(g);
+}
+function rebuildAnimals(seed) {
+  animalDetailTris = 0;
+  wildlife.forEach((g) => {
+    const old = g.userData.twins[1];
+    const detail = buildAnimalDetail(g, seed);
+    g.remove(old);
+    old.traverse((c) => { if (c.isMesh) c.geometry.dispose(); });
+    g.add(detail);
+    g.userData.twins[1] = detail;
+    g.userData.detailTris = countTris(detail);
+    animalDetailTris += g.userData.detailTris;
+    g.userData.wings = [...(g.userData.twins[0].userData.wings || []), ...(detail.userData.wings || [])];
+    g.userData.heads = [g.userData.twins[0].userData.head, detail.userData.head].filter(Boolean);
+    g.userData.spring = detail.userData.spring || [];
+    g.userData.springV = 0; g.userData.springX = 0;
+  });
 }
 globalThis.__animalTris = { get flat() { return animalFlatTris; }, get detail() { return animalDetailTris; } };
 globalThis.__setAnimalStep = (n) => {
@@ -1642,6 +1755,51 @@ place('Small Indian Mongoose', mongoose, 'valley', 1.4, 'walk', [5, 6.8, 4, 1.6]
 place('Gold Dust Day Gecko', gecko, 'valley', 1.8, 'cling', [-5.5, 1.8, 3.42]);
 
 applyStep(currentStep); // refresh stats + animal twin visibility now wildlife exists
+
+// ---------- Seed shuffle wiring ----------
+const seedLabel = document.getElementById('seedLabel');
+function refreshSeedUI() {
+  seedLabel.textContent = `Seed ${currentSeed}`;
+  const url = new URL(location.href);
+  if (currentSeed === DEFAULT_SEED) url.searchParams.delete('seed');
+  else url.searchParams.set('seed', currentSeed);
+  history.replaceState(null, '', url);
+}
+function setSeed(seed) {
+  const t0 = performance.now();
+  currentSeed = seed;
+  buildDetailedPlants(seed);
+  rebuildAnimals(seed);
+  // Hover proxies follow the re-grown crowns.
+  hoverProxies.forEach((proxy) => {
+    const m = proxy.userData.ref;
+    m.userData.detailedGeo.computeBoundingBox();
+    const bb = m.userData.detailedGeo.boundingBox;
+    const size = bb.getSize(new THREE.Vector3()), center = bb.getCenter(new THREE.Vector3());
+    proxy.geometry.dispose();
+    proxy.geometry = new THREE.BoxGeometry(Math.max(size.x, 0.8), size.y, Math.max(size.z, 0.8));
+    proxy.position.copy(m.position).add(center);
+    proxy.updateMatrixWorld(true);
+  });
+  lastRebuildMs = performance.now() - t0;
+  refreshSeedUI();
+  applyStep(currentStep); // re-point meshes at new geometry, refresh stats
+  applyFilter();
+}
+let seedBusy = false;
+function queueSeed(seed) { // let "Growing…" paint before the synchronous rebuild
+  if (seedBusy) return; seedBusy = true;
+  seedLabel.textContent = 'Growing…';
+  setTimeout(() => { setSeed(seed); seedBusy = false; }, 30);
+}
+document.getElementById('seedShuffle').addEventListener('click', () => {
+  let next = currentSeed;
+  while (next === currentSeed) next = 1 + Math.floor(Math.random() * 99999);
+  queueSeed(next);
+});
+seedLabel.addEventListener('click', () => queueSeed(DEFAULT_SEED)); // tap seed = back to original
+refreshSeedUI();
+globalThis.__flora = { get seed() { return currentSeed; }, setSeed, get rebuildMs() { return lastRebuildMs; } };
 function updateWildlife(t) {
   wildlife.forEach((g, i) => {
     // breathing + spring-lag secondary motion (tails) on detailed twin
