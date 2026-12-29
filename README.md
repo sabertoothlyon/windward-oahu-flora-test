@@ -23,6 +23,14 @@ Use the step buttons at the bottom to add one layer at a time:
 - **Final\*** — inferred finishers (steps 5–7 were behind the reel's DM
   funnel): stronger wind sway, drifting pollen, ACES filmic grade + vignette
 
-Single self-contained `index.html` (~70 KB), Three.js from CDN.
+**Shuffle seed** re-grows every specimen from a new seed — branch
+structure, tint and asymmetry for plants and animals, same species and
+spots (Flat stays untouched). The seed shows in the HUD and URL
+(`?seed=42` is shareable; seed 1 is the original look, and tapping the
+seed label returns to it). From the Materials step up, biome tint zones
+shift the palette by elevation: cool blue-green ridge, deep saturated
+gulch, warm valley, sun-warmed lowland, sandy coast around the cove.
+
+Single self-contained `index.html` (~99 KB), Three.js from CDN.
 Detailed scene: ~51k triangles (flat original: ~13k). Hover uses
 invisible box proxies so inspection stays cheap.
