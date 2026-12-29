@@ -1492,11 +1492,22 @@ function bird({ body, head = body, beak = 0x333333, legs = 0x8a6a4a, legH = 0.25
   const y = legH + 0.18;
   const parts = [
     solid([[0.22, [0, y, 0], [0.9, 0.85, 1.35], body]]),
-    stick([-0.08, legH, 0], [-0.08, 0, 0], 0.025, legs),
-    stick([0.08, legH, 0], [0.08, 0, 0], 0.025, legs),
+    ...(ANIMAL_DETAIL ? [] : [stick([-0.08, legH, 0], [-0.08, 0, 0], 0.025, legs),
+      stick([0.08, legH, 0], [0.08, 0, 0], 0.025, legs)]),
     spike(0.1, 0.35, [0, y, -0.38], -Math.PI / 2, body)
   ];
   g.add(mesh(mergeGeometries(parts, false)));
+  if (ANIMAL_DETAIL) { // articulated leg pivots at the hip for procedural stepping
+    g.userData.legs = [-1, 1].map((side) => {
+      const hip = new THREE.Group(); hip.position.set(side * 0.08, legH + 0.04, 0);
+      const lp = [stick([0, 0, 0], [0, -legH - 0.02, 0.01], 0.025, legs)];
+      [-0.5, 0, 0.5].forEach((a) => lp.push(stick([0, -legH - 0.02, 0.01],
+        [Math.sin(a) * 0.09, -legH - 0.04, 0.01 + Math.cos(a) * 0.1], 0.012, legs))); // toes
+      hip.add(mesh(mergeGeometries(lp, false)));
+      hip.userData = { side, front: 1, hipY: legH + 0.04 };
+      g.add(hip); return hip;
+    });
+  }
   if (ANIMAL_DETAIL) {
     g.add(bodyCards([0, y, -0.02], [0.2, 0.19, 0.3], 90, body, 'feather', 0.17));
     // tail feather fan
@@ -1573,7 +1584,13 @@ function honu() {
     const f = mesh(solid([[0.3, [side * 0.45, 0, -0.05], [1.6, 0.15, 0.6], 0x6f7d45]]));
     f.position.set(side * 0.4, 0.2, 0.4); f.userData.side = side; g.add(f); return f;
   });
-  g.add(mesh(solid([[0.18, [-0.45, 0.15, -0.65], [1.2, 0.2, 0.8], 0x6f7d45], [0.18, [0.45, 0.15, -0.65], [1.2, 0.2, 0.8], 0x6f7d45]])));
+  if (ANIMAL_DETAIL) {
+    [-1, 1].forEach((side) => {
+      const f = mesh(solid([[0.18, [side * 0.18, 0, -0.08], [1.2, 0.2, 0.8], 0x6f7d45]]));
+      f.position.set(side * 0.35, 0.15, -0.55); f.userData.side = side; f.userData.rear = true;
+      g.add(f); g.userData.wings.push(f);
+    });
+  } else g.add(mesh(solid([[0.18, [-0.45, 0.15, -0.65], [1.2, 0.2, 0.8], 0x6f7d45], [0.18, [0.45, 0.15, -0.65], [1.2, 0.2, 0.8], 0x6f7d45]])));
   return g;
 }
 
@@ -1582,7 +1599,8 @@ const apapane = () => bird({ body: 0xb5121b, beak: 0x111111, legs: 0x222222, leg
   extra: [blob(0.07, [0, -0.1, -0.2], [2.4, 0.8, 1.6], 0x141414, 0)] });
 const elepaio = () => {
   const g = bird({ body: 0x7a4e2d, legH: 0.12, extra: [blob(0.08, [0, -0.04, 0.05], [1.1, 0.9, 1], 0xf4efe4, 0)] });
-  g.add(mesh(stick([0, 0.33, -0.25], [0, 0.72, -0.62], 0.05, 0x5a3820))); // cocked tail
+  const et = mesh(stick([0, 0.33, -0.25], [0, 0.72, -0.62], 0.05, 0x5a3820)); // cocked tail
+  g.add(et); if (ANIMAL_DETAIL) (g.userData.spring = g.userData.spring || []).push(et);
   return g;
 };
 const cardinal = () => bird({ body: 0x9aa0a8, head: 0xd11f26, beak: 0xd9b08c, legs: 0x6a5a50,
@@ -1593,7 +1611,8 @@ const mynah = () => bird({ body: 0x5a3b28, head: 0x121212, beak: 0xf5c518, legs:
 const moa = () => {
   const g = bird({ body: 0x8a2f16, head: 0xe0a01c, beak: 0xd8b060, legs: 0x8c8a5a, legH: 0.32,
     extra: [blob(0.08, [0, 0.2, 0.05], [0.4, 1, 1.4], 0xe01b1b, 0), blob(0.13, [0, -0.08, -0.02], [1, 1.2, 1], 0xe0a01c, 0)] });
-  [-0.08, 0, 0.08].forEach((x) => g.add(mesh(tube([[x, 0.5, -0.25], [x * 2, 1.05, -0.5], [x * 3, 0.95, -0.85], [x * 3, 0.55, -1.0]], 0.045, 0x14523f, 8))));
+  [-0.08, 0, 0.08].forEach((x) => { const mt = mesh(tube([[x, 0.5, -0.25], [x * 2, 1.05, -0.5], [x * 3, 0.95, -0.85], [x * 3, 0.55, -1.0]], 0.045, 0x14523f, 8));
+    g.add(mt); if (ANIMAL_DETAIL) (g.userData.spring = g.userData.spring || []).push(mt); });
   return g;
 };
 
@@ -1601,8 +1620,15 @@ const moa = () => {
 function puaa() {
   const g = new THREE.Group();
   const parts = [solid([[0.5, [0, 0.65, 0], [0.85, 0.85, 1.4], 0x2e221c]])];
-  [[-0.25, 0.4], [0.25, 0.4], [-0.25, -0.4], [0.25, -0.4]].forEach(([x, z]) => parts.push(stick([x, 0.45, z], [x, 0, z], 0.09, 0x241a15)));
+  if (!ANIMAL_DETAIL) [[-0.25, 0.4], [0.25, 0.4], [-0.25, -0.4], [0.25, -0.4]].forEach(([x, z]) => parts.push(stick([x, 0.45, z], [x, 0, z], 0.09, 0x241a15)));
   g.add(mesh(mergeGeometries(parts, false)));
+  if (ANIMAL_DETAIL) g.userData.legs = [[-0.25, 0.4], [0.25, 0.4], [-0.25, -0.4], [0.25, -0.4]].map(([x, z]) => {
+    const hip = new THREE.Group(); hip.position.set(x, 0.48, z);
+    hip.add(mesh(mergeGeometries([stick([0, 0, 0], [0, -0.46, 0], 0.09, 0x241a15),
+      solid([[0.09, [0, -0.47, 0.04], [0.9, 0.5, 1.2], 0x1f1712]])], false)));
+    hip.userData = { side: Math.sign(x), front: z > 0 ? 1 : -1, hipY: 0.48 };
+    g.add(hip); return hip;
+  });
   const head = new THREE.Group();
   head.position.set(0, 0.7, 0.6);
   head.add(mesh(mergeGeometries([
@@ -1632,8 +1658,14 @@ function mongoose() {
   const parts = [solid([[0.17, [0, 0.24, 0], [0.8, 0.8, 2.4], 0xa07a3a], [0.11, [0, 0.32, 0.45], [1, 1, 1.2], 0xa07a3a], ...eyes(0.08, 0.36, 0.54, 0.022)]),
     spike(0.07, 0.22, [0, 0.3, 0.65], Math.PI / 2, 0x7a5a28),
     spike(0.1, 0.8, [0, 0.27, -0.75], -Math.PI / 2, 0x8f6c32)];
-  [[-0.1, 0.25], [0.1, 0.25], [-0.1, -0.25], [0.1, -0.25]].forEach(([x, z]) => parts.push(stick([x, 0.2, z], [x, 0, z], 0.035, 0x6b4f24)));
+  if (!ANIMAL_DETAIL) [[-0.1, 0.25], [0.1, 0.25], [-0.1, -0.25], [0.1, -0.25]].forEach(([x, z]) => parts.push(stick([x, 0.2, z], [x, 0, z], 0.035, 0x6b4f24)));
   g.add(mesh(mergeGeometries(parts, false)));
+  if (ANIMAL_DETAIL) g.userData.legs = [[-0.1, 0.25], [0.1, 0.25], [-0.1, -0.25], [0.1, -0.25]].map(([x, z]) => {
+    const hip = new THREE.Group(); hip.position.set(x, 0.22, z);
+    hip.add(mesh(stick([0, 0, 0], [0, -0.21, 0.02], 0.035, 0x6b4f24)));
+    hip.userData = { side: Math.sign(x), front: z > 0 ? 1 : -1, hipY: 0.22 };
+    g.add(hip); return hip;
+  });
   if (ANIMAL_DETAIL) {
     drainEyes(g);
     g.add(bodyCards([0, 0.26, -0.05], [0.14, 0.14, 0.42], 130, 0xb08a44, 'fur', 0.15));
@@ -1646,9 +1678,22 @@ function gecko() {
   const parts = [solid([[0.1, [0, 0.08, 0], [0.9, 0.6, 2], 0x7ee02a], [0.08, [0, 0.09, 0.26], [1, 0.7, 1.2], 0x7ee02a],
     ...eyes(0.07, 0.12, 0.3, 0.03, 0x1fa8ff), [0.025, [0, 0.15, -0.05], [1, 0.5, 1], 0xe0301f], [0.025, [0.03, 0.145, -0.13], [1, 0.5, 1], 0xe0301f],
     [0.04, [0, 0.14, 0.13], [1.5, 0.4, 1], 0xf2c33a]]),
-    tube([[0, 0.07, -0.18], [0, 0.05, -0.4], [0.14, 0.05, -0.55]], 0.03, 0x6ccc25, 6)];
-  [[-1, 0.12], [1, 0.12], [-1, -0.12], [1, -0.12]].forEach(([s, z]) => parts.push(stick([0, 0.07, z], [s * 0.2, 0, z], 0.022, 0x6ccc25)));
+    ...(ANIMAL_DETAIL ? [] : [tube([[0, 0.07, -0.18], [0, 0.05, -0.4], [0.14, 0.05, -0.55]], 0.03, 0x6ccc25, 6)])];
+  if (!ANIMAL_DETAIL) [[-1, 0.12], [1, 0.12], [-1, -0.12], [1, -0.12]].forEach(([s, z]) => parts.push(stick([0, 0.07, z], [s * 0.2, 0, z], 0.022, 0x6ccc25)));
   g.add(mesh(mergeGeometries(parts, false)));
+  if (ANIMAL_DETAIL) {
+    g.userData.legs = [[-1, 0.12], [1, 0.12], [-1, -0.12], [1, -0.12]].map(([sd, z]) => {
+      const hip = new THREE.Group(); hip.position.set(0, 0.07, z);
+      const lp = [stick([0, 0, 0], [sd * 0.2, -0.07, 0], 0.022, 0x6ccc25)];
+      [-0.6, -0.2, 0.2, 0.6].forEach((a) => lp.push(stick([sd * 0.2, -0.07, 0],
+        [sd * 0.2 + Math.sin(a) * 0.05, -0.075, Math.cos(a) * 0.05], 0.008, 0x6ccc25))); // toe pads
+      hip.add(mesh(mergeGeometries(lp, false)));
+      hip.userData = { side: sd, front: z > 0 ? 1 : -1, hipY: 0.07 };
+      g.add(hip); return hip;
+    });
+    const tail = mesh(tube([[0, 0, 0], [0, -0.02, -0.22], [0.14, -0.02, -0.37]], 0.03, 0x6ccc25, 6));
+    tail.position.set(0, 0.07, -0.18); g.add(tail); g.userData.spring = [tail];
+  }
   return g;
 }
 
@@ -1705,6 +1750,7 @@ function place(name, make, zone, scale, mode, o) {
     twins: [flat, detail],
     wings: [...(flat.userData.wings || []), ...(detail.userData.wings || [])],
     heads: [flat.userData.head, detail.userData.head].filter(Boolean),
+    legs: detail.userData.legs || [],
     spring: detail.userData.spring || [], springV: 0, springX: 0 });
   scene.add(g); wildlife.push(g);
 }
@@ -1722,6 +1768,7 @@ function rebuildAnimals(seed) {
     g.userData.wings = [...(g.userData.twins[0].userData.wings || []), ...(detail.userData.wings || [])];
     g.userData.heads = [g.userData.twins[0].userData.head, detail.userData.head].filter(Boolean);
     g.userData.spring = detail.userData.spring || [];
+    g.userData.legs = detail.userData.legs || [];
     g.userData.springV = 0; g.userData.springX = 0;
   });
 }
@@ -1800,50 +1847,148 @@ document.getElementById('seedShuffle').addEventListener('click', () => {
 seedLabel.addEventListener('click', () => queueSeed(DEFAULT_SEED)); // tap seed = back to original
 refreshSeedUI();
 globalThis.__flora = { get seed() { return currentSeed; }, setSeed, get rebuildMs() { return lastRebuildMs; } };
+// ---------- Procedural locomotion (no rig: code-driven gaits) ----------
+// Per-species gait params: speed, stride length, step lift, body bob,
+// spine undulation, idle/walk durations, wander radius around home.
+const GAITS = [
+  [/Aeʻo/,        { speed: 0.32, stride: 0.55, lift: 0.16, bob: 0.02, spine: 0.03, idle: [2.5, 5], walk: [3, 6], radius: 1.1, peck: 0.7 }],
+  [/ʻAlae/,       { speed: 0.45, stride: 0.4, lift: 0.07, bob: 0.03, spine: 0.04, idle: [1.5, 3.5], walk: [2.5, 5], radius: 1.3, peck: 0.5, headPump: 1 }],
+  [/ʻAukuʻu/,     { speed: 0.16, stride: 0.45, lift: 0.1, bob: 0.01, spine: 0.02, idle: [4, 8], walk: [2, 4], radius: 0.7, peck: 0.9 }],
+  [/Kōlea/,       { speed: 1.5, stride: 0.5, lift: 0.09, bob: 0.025, spine: 0.03, idle: [1.2, 2.6], walk: [0.7, 1.4], radius: 2.2, peck: 0.8, burst: 1 }],
+  [/Cardinal/,    { speed: 0.8, stride: 0.32, lift: 0.06, bob: 0.04, spine: 0.05, idle: [1, 2.5], walk: [1, 2.2], radius: 1.2, peck: 0.9, hop: 0.5 }],
+  [/Mynah/,       { speed: 1.05, stride: 0.38, lift: 0.07, bob: 0.035, spine: 0.05, idle: [0.8, 2], walk: [1.2, 2.6], radius: 1.7, peck: 0.7, headPump: 1 }],
+  [/Moa/,         { speed: 0.62, stride: 0.45, lift: 0.11, bob: 0.045, spine: 0.06, idle: [1.5, 3.5], walk: [2.5, 5], radius: 1.9, peck: 1, strut: 1 }],
+  [/Puaʻa/,       { speed: 0.55, stride: 0.6, lift: 0.07, bob: 0.03, spine: 0.05, idle: [2.5, 5], walk: [3, 6], radius: 1.7, peck: 0.65, quad: 1 }],
+  [/Mongoose/,    { speed: 1.35, stride: 0.55, lift: 0.08, bob: 0.06, spine: 0.16, idle: [0.8, 2.2], walk: [1, 2.4], radius: 3.2, peck: 0.3, quad: 1, bound: 1 }],
+  [/Gecko/,       { speed: 0.85, stride: 0.3, lift: 0.035, bob: 0.012, spine: 0.3, idle: [1.5, 4], walk: [0.5, 1.2], radius: 0.55, peck: 0, quad: 1, burst: 1 }],
+  [/ʻApapane|ʻElepaio/, { speed: 0.5, stride: 0.3, lift: 0.05, bob: 0.05, spine: 0.05, idle: [0.8, 2], walk: [0.4, 0.9], radius: 0.45, peck: 0.6, hop: 1 }],
+];
+const gaitFor = (name) => (GAITS.find(([re]) => re.test(name)) || [null,
+  { speed: 0.6, stride: 0.4, lift: 0.07, bob: 0.03, spine: 0.04, idle: [1.5, 3.5], walk: [2, 4], radius: 1.4, peck: 0.6 }])[1];
+const locoRng = mulberry(0x10C0);
+const randRange = ([a, b]) => a + locoRng() * (b - a);
+let lastWildT = null;
 function updateWildlife(t) {
+  const dt = lastWildT === null ? 0.016 : Math.min(0.05, Math.max(0.001, t - lastWildT));
+  lastWildT = t;
   wildlife.forEach((g, i) => {
-    // breathing + spring-lag secondary motion (tails) on detailed twin
-    const detail = g.userData.twins[1];
-    if (detail.visible) {
-      const br = 1 + Math.sin(t * 2.2 + i * 1.7) * 0.012;
-      detail.scale.set(1, br, 1);
-      const target = Math.sin(t * 3.1 + i * 2.3) * 0.18 - (g.userData.lastY !== undefined ? (g.rotation.y - g.userData.lastY) * 2.2 : 0);
-      g.userData.springV += (target - g.userData.springX) * 0.08;
-      g.userData.springV *= 0.82;
-      g.userData.springX += g.userData.springV;
-      g.userData.spring.forEach((s) => { s.rotation.y = g.userData.springX; s.rotation.x = Math.sin(t * 4.3 + i) * 0.05; });
+    const u = g.userData, detail = u.twins[1], { mode, o, wings, heads } = u;
+    if (!u.loco) { // init locomotion state at home position
+      const home = mode === 'perch' || mode === 'cling' ? [o[0], o[2]]
+        : mode === 'walk' || mode === 'wade' ? [o[0], o[1]] : [0, 0];
+      u.loco = { gait: gaitFor(u.name), home, x: home[0], z: home[1],
+        heading: locoRng() * TAU, phase: locoRng() * TAU, state: 'idle',
+        timer: randRange([0.5, 3]), tx: home[0], tz: home[1], speedNow: 0, turn: 0 };
     }
-    g.userData.lastY = g.rotation.y;
-    const { mode, o, wings, heads } = g.userData;
+    const L = u.loco, G = L.gait;
+    // breathing + spring-lag tail chain on detailed twin
+    if (detail.visible) {
+      detail.scale.set(1, 1 + Math.sin(t * 2.2 + i * 1.7) * 0.012, 1);
+      const target = Math.sin(t * 3.1 + i * 2.3) * 0.14 - L.turn * 1.6
+        + (L.state === 'walk' ? Math.sin(L.phase) * G.spine * 1.4 : 0);
+      u.springV += (target - u.springX) * 0.07; u.springV *= 0.84; u.springX += u.springV;
+      u.spring.forEach((sp, k) => { sp.rotation.y = u.springX * (1 + k * 0.25);
+        sp.rotation.x = Math.sin(t * 4.3 + i + k) * 0.05; });
+    }
     if (mode === 'fly') {
       const [cx, h, cz, r, speed, rate, size] = o;
-      const a = t * speed + i;
-      g.position.set(cx + Math.cos(a) * r, h + Math.sin(t * 0.7 + i) * 0.4, cz + Math.sin(a) * r);
+      const bat = /Bat/.test(u.name), iwa = /ʻIwa/.test(u.name);
+      const wob = bat ? Math.sin(t * 2.7 + i) * 0.7 : 0; // bat erratic path
+      const a = t * speed + i + wob * 0.12, rr = r + wob;
+      g.position.set(cx + Math.cos(a) * rr, h + Math.sin(t * 0.7 + i) * 0.4 + (bat ? Math.sin(t * 5.1) * 0.25 : 0),
+        cz + Math.sin(a) * rr);
       g.rotation.y = -a;
-      wings.forEach((w) => { w.rotation.z = Math.sin(t * rate) * size * w.userData.side; });
-    } else if (mode === 'swim') {
-      const [r, speed] = o;
-      const a = t * speed;
-      g.position.set(COVE.x + Math.cos(a) * r, coveY - 0.1, COVE.z + Math.sin(a) * r);
-      g.rotation.y = -a;
-      wings.forEach((w) => { w.rotation.z = Math.sin(t * 2) * 0.35 * w.userData.side; });
-    } else if (mode === 'perch') {
-      g.position.set(o[0], o[1] + Math.max(0, Math.sin(t * 3 + i)) * 0.12, o[2]);
-      g.rotation.y = Math.sin(t * 0.6 + i) * 0.8;
-    } else if (mode === 'cling') {
-      g.position.set(...o);
-      g.rotation.x = -Math.PI / 2; // head up the trunk
-    } else {
-      // Two poses: forage in place, then walk
-      const [x, z, dist, speed] = o;
-      const phase = t * speed + i;
-      const moving = Math.sin(phase * 2) > 0;
-      const px = x + Math.sin(phase) * dist;
-      const bob = moving ? Math.abs(Math.sin(t * 10)) * 0.05 : 0;
-      g.position.set(px, (mode === 'wade' ? coveY - 0.15 : sampleGroundY(px, z)) + bob, z);
-      g.rotation.y = Math.cos(phase) >= 0 ? Math.PI / 2 : -Math.PI / 2;
-      heads.forEach((h) => { h.rotation.x = moving ? Math.sin(t * 6 + i) * 0.08 : Math.max(0, Math.sin(t * 5 + i)) * 0.8; });
+      g.rotation.z = 0.32 + Math.sin(t * 0.9 + i) * 0.08; // bank into the turn
+      g.rotation.x = Math.sin(t * 1.3 + i) * 0.05;
+      // flap bursts with glide phases (frigatebird mostly glides)
+      const burst = iwa ? Math.max(0, Math.sin(t * 0.35 + i)) ** 3
+        : 0.35 + 0.65 * Math.max(0, Math.sin(t * (bat ? 1.6 : 0.55) + i * 2));
+      wings.forEach((w) => {
+        w.rotation.z = w.userData.side * (Math.sin(t * rate + i) * size * burst
+          + (1 - burst) * 0.16); // glide dihedral
+        w.rotation.x = Math.cos(t * rate + i) * 0.12 * burst; // wing pitch lag
+      });
+      return;
     }
+    if (mode === 'swim') { // honu: power stroke + glide, body roll/pitch
+      const [r, speed] = o, a = t * speed;
+      const stroke = Math.sin(t * 2.1);
+      g.position.set(COVE.x + Math.cos(a) * r, coveY - 0.1 + Math.sin(t * 1.05) * 0.06, COVE.z + Math.sin(a) * r);
+      g.rotation.y = -a;
+      g.rotation.z = stroke * 0.07; g.rotation.x = Math.cos(t * 2.1) * 0.05;
+      wings.forEach((w) => {
+        const ph = t * 2.1 - (w.userData.rear ? 1.1 : 0); // rear flippers lag
+        w.rotation.z = Math.sin(ph) * (w.userData.rear ? 0.22 : 0.42) * w.userData.side;
+        w.rotation.y = Math.cos(ph) * 0.18 * w.userData.side; // feathering
+      });
+      return;
+    }
+    // ---- ground / wade / perch / cling: idle <-> walk state machine ----
+    L.timer -= dt;
+    if (L.timer <= 0) {
+      if (L.state === 'idle') {
+        L.state = 'walk'; L.timer = randRange(G.walk);
+        const ang = locoRng() * TAU, rad = G.radius * (0.35 + locoRng() * 0.65);
+        L.tx = L.home[0] + Math.cos(ang) * rad; L.tz = L.home[1] + Math.sin(ang) * rad;
+      } else { L.state = 'idle'; L.timer = randRange(G.idle); }
+    }
+    let moving = 0;
+    if (L.state === 'walk') {
+      const dx = L.tx - L.x, dz = L.tz - L.z, dist = Math.hypot(dx, dz);
+      if (dist < 0.12) { L.state = 'idle'; L.timer = randRange(G.idle); }
+      else {
+        const want = Math.atan2(dx, dz);
+        let dh = want - L.heading;
+        while (dh > Math.PI) dh -= TAU; while (dh < -Math.PI) dh += TAU;
+        const turnRate = (G.burst ? 7 : 3.2) * dt;
+        const applied = Math.max(-turnRate, Math.min(turnRate, dh));
+        L.heading += applied; L.turn = applied / Math.max(dt, 0.001) * 0.12;
+        const accel = G.burst ? 6 : 2.2;
+        L.speedNow = Math.min(G.speed, L.speedNow + accel * dt);
+        moving = L.speedNow / G.speed;
+        L.x += Math.sin(L.heading) * L.speedNow * dt;
+        L.z += Math.cos(L.heading) * L.speedNow * dt;
+        L.phase += (L.speedNow * dt / G.stride) * Math.PI; // stride-locked gait phase
+      }
+    }
+    if (L.state !== 'walk') { L.speedNow = Math.max(0, L.speedNow - 3 * dt); L.turn *= 0.9; }
+    const ph = L.phase;
+    // body: bob, spine undulation, roll, pitch (bounding flex for mongoose)
+    const bobY = moving * Math.abs(Math.sin(ph)) * G.bob + (G.hop ? moving * Math.max(0, Math.sin(ph)) * 0.09 : 0);
+    const baseY = mode === 'perch' ? o[1] : mode === 'cling' ? o[1]
+      : mode === 'wade' ? coveY - 0.15 : sampleGroundY(L.x, L.z);
+    g.position.set(L.x, baseY + bobY, L.z);
+    g.rotation.y = L.heading;
+    g.rotation.x = mode === 'cling' ? -Math.PI / 2 : moving * Math.sin(ph * 2) * (G.bound ? 0.09 : 0.025);
+    g.rotation.z = moving * Math.sin(ph) * (G.quad ? 0.035 : 0.06); // weight shift
+    if (detail.visible) detail.rotation.y = moving * Math.sin(ph) * G.spine; // spine wave
+    // legs: IK-ish stepping — swing + lift arc, planted stance phase.
+    // Biped alternates; quadruped trots (diagonal pairs); gecko lateral sequence.
+    (u.legs || []).forEach((leg) => {
+      const { side, front } = leg.userData;
+      const off = G.quad ? (side * front > 0 ? 0 : Math.PI) + (G.spine > 0.2 ? front * 0.5 : 0)
+        : (side > 0 ? 0 : Math.PI);
+      const swing = Math.sin(ph + off), lift = Math.max(0, Math.cos(ph + off));
+      leg.rotation.x = swing * (0.42 + G.lift) * moving;
+      leg.rotation.z = side * lift * 0.06 * moving;
+      leg.position.y = leg.userData.hipY + lift * G.lift * moving;
+    });
+    // head: stabilization against body bob + species behavior
+    heads.forEach((hd) => {
+      if (moving > 0.05) {
+        hd.rotation.x = -bobY * 2.2 + Math.sin(ph * 2) * 0.05
+          + (G.strut ? Math.sin(ph * 2) * 0.16 : 0)          // moa head thrust
+          + (G.headPump ? Math.max(0, Math.sin(ph * 2)) * 0.22 : 0); // gallinule/mynah pump
+        hd.position.z = (hd.userData.baseZ ?? (hd.userData.baseZ = hd.position.z))
+          + (G.strut ? Math.sin(ph * 2 - 0.6) * 0.05 * moving : 0);
+        hd.rotation.y = -L.turn * 0.35; // look into turns
+      } else {
+        const peckCycle = Math.sin(t * (G.peck ? 2.6 : 1.4) + i * 2.1);
+        hd.rotation.x = G.peck && peckCycle > 0.55 ? (peckCycle - 0.55) * 1.7 * G.peck
+          : Math.sin(t * 1.8 + i) * 0.09;                    // idle scan / peck / root
+        hd.rotation.y = Math.sin(t * 0.9 + i * 1.3) * 0.45;  // head tracking
+      }
+    });
   });
 }
 
