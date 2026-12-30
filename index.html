@@ -24,6 +24,19 @@
   #steps { position: absolute; bottom: 58px; left: 50%; transform: translateX(-50%); display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; background: rgba(15,23,19,0.85); backdrop-filter: blur(8px); padding: 8px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.16); max-width: 96vw; }
   #steps button { font-size: 12px; padding: 7px 11px; }
   #vignette { position: absolute; inset: 0; pointer-events: none; opacity: 0; transition: opacity 0.8s; background: radial-gradient(ellipse at center, transparent 55%, rgba(8,18,14,0.42) 100%); }
+  /* Diorama tilt-shift: feathered backdrop-blur strips top/bottom (two
+     strengths each so blur deepens toward the frame edge), plus a
+     diorama-only vignette. All pointer-events none, under the HUD. */
+  .dioBlur { position: fixed; left: 0; right: 0; pointer-events: none; z-index: 1; opacity: 0; transition: opacity 0.6s; }
+  .dioBlurTop { top: 0; height: 26vh; backdrop-filter: blur(5px) saturate(1.04); -webkit-backdrop-filter: blur(5px) saturate(1.04); mask-image: linear-gradient(to bottom, #000 45%, transparent); -webkit-mask-image: linear-gradient(to bottom, #000 45%, transparent); }
+  .dioBlurTopEdge { top: 0; height: 13vh; backdrop-filter: blur(11px) saturate(1.04); -webkit-backdrop-filter: blur(11px) saturate(1.04); mask-image: linear-gradient(to bottom, #000 35%, transparent); -webkit-mask-image: linear-gradient(to bottom, #000 35%, transparent); }
+  .dioBlurBottom { bottom: 0; height: 26vh; backdrop-filter: blur(5px) saturate(1.04); -webkit-backdrop-filter: blur(5px) saturate(1.04); mask-image: linear-gradient(to top, #000 45%, transparent); -webkit-mask-image: linear-gradient(to top, #000 45%, transparent); }
+  .dioBlurBottomEdge { bottom: 0; height: 13vh; backdrop-filter: blur(11px) saturate(1.04); -webkit-backdrop-filter: blur(11px) saturate(1.04); mask-image: linear-gradient(to top, #000 35%, transparent); -webkit-mask-image: linear-gradient(to top, #000 35%, transparent); }
+  #dioVignette { position: fixed; inset: 0; pointer-events: none; z-index: 1; opacity: 0; transition: opacity 0.6s; background: radial-gradient(ellipse at center, transparent 52%, rgba(20,28,24,0.28) 100%); }
+  body.diorama .dioBlur, body.diorama #dioVignette { opacity: 1; }
+  body.diorama-night #dioVignette { background: radial-gradient(ellipse at center, transparent 40%, rgba(0,0,0,0.58) 100%); }
+  #hud, #steps, #tooltip, #stats { z-index: 5; }
+  #stats { right: 64px; } /* clear of the ☰ button */
   @media (max-width: 700px) { #steps { bottom: 52px; } #steps button { font-size: 11px; padding: 6px 8px; } #hud { max-width: 78vw; } }
 </style>
 <script type="importmap">
@@ -48,11 +61,17 @@
     <button class="active" id="wildToggle">Wildlife: on</button>
     <button id="seedShuffle" title="Re-grow every specimen from a new seed (same species, same spots)">Shuffle seed</button>
     <button id="seedLabel" title="Current seed — shareable via ?seed=N in the URL">Seed 1</button>
+    <button id="dioramaToggle" aria-pressed="false" title="Tiny-world diorama: 85mm long lens + tilt-shift blur. Tap to cycle off → day → night (lanterns &amp; fireflies) → off. Shareable via ?diorama=day|night">☰ Diorama: off</button>
   </div>
 </div>
 <div id="stats">Total triangles: --</div>
 
 <div id="vignette"></div>
+<div class="dioBlur dioBlurTop"></div>
+<div class="dioBlur dioBlurTopEdge"></div>
+<div class="dioBlur dioBlurBottom"></div>
+<div class="dioBlur dioBlurBottomEdge"></div>
+<div id="dioVignette"></div>
 <div id="steps">
   <button data-step="0">Flat</button>
   <button data-step="1">1 Real shapes</button>
@@ -1136,13 +1155,16 @@ const groundTex = groundTexture();
 // Sky gradient dome (step 3+)
 const sky = new THREE.Mesh(new THREE.SphereGeometry(130, 24, 14), new THREE.ShaderMaterial({
   side: THREE.BackSide, depthWrite: false, fog: false,
-  uniforms: { uMist: { value: 0 } },
+  uniforms: { uMist: { value: 0 }, uPastel: { value: 0 }, uNight: { value: 0 } },
   vertexShader: 'varying vec3 vP; void main(){ vP = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
-  fragmentShader: `varying vec3 vP; uniform float uMist;
+  fragmentShader: `varying vec3 vP; uniform float uMist; uniform float uPastel; uniform float uNight;
     void main(){ float h = clamp(normalize(vP).y * 1.6 + 0.25, 0.0, 1.0);
       vec3 clear = mix(vec3(0.86,0.92,0.90), vec3(0.45,0.68,0.82), h);
       vec3 misty = mix(vec3(0.88,0.93,0.90), vec3(0.68,0.80,0.80), h);
-      gl_FragColor = vec4(mix(clear, misty, uMist), 1.0); }`
+      vec3 col = mix(clear, misty, uMist);
+      col = mix(col, mix(vec3(0.91,0.94,0.90), vec3(0.60,0.77,0.80), h), uPastel); // diorama pastel
+      col = mix(col, mix(vec3(0.035,0.055,0.075), vec3(0.004,0.008,0.018), h), uNight); // diorama black-mist night
+      gl_FragColor = vec4(col, 1.0); }`
 }));
 sky.visible = false; scene.add(sky);
 
@@ -1259,6 +1281,7 @@ function applyStep(n) {
   if (globalThis.__setAnimalStep) globalThis.__setAnimalStep(n);
   document.getElementById('stats').textContent =
     `${meshes.length} models + 18 animals | Seed ${currentSeed}${lastRebuildMs !== null ? ` (rebuilt ${Math.round(lastRebuildMs)}ms)` : ''} | Total triangles: ${((detailed ? detailedTris : totalTris) + (globalThis.__animalTris ? (detailed ? globalThis.__animalTris.detail : globalThis.__animalTris.flat) : 0)).toLocaleString()}`;
+  if (globalThis.__dioramaGrade) globalThis.__dioramaGrade(); // diorama grade rides on top of step values
 }
 document.querySelectorAll('#steps button').forEach((btn) =>
   btn.addEventListener('click', () => applyStep(Number(btn.dataset.step))));
@@ -2339,6 +2362,8 @@ document.querySelectorAll('#hud button[data-zone]').forEach((btn) => {
     applyFilter();
     desiredCamPos.set(...zoneTargets[zone].pos);
     desiredTarget.set(...zoneTargets[zone].target);
+    if (dioramaMode !== 'off') // long lens: same framing from ~2.1x farther
+      desiredCamPos.sub(desiredTarget).multiplyScalar(dioSnap.factor).add(desiredTarget);
     isTransitioning = true;
   });
 });
@@ -2383,6 +2408,222 @@ function updateHover(nowMs) {
     document.body.style.cursor = hits.length > 0 ? 'pointer' : 'default';
   }
 }
+// ---------- Diorama mode (85mm tiny-world) ----------
+// Reel recipe: long lens + softened colours + background blur; night =
+// black mist with lantern/firefly glow. Off is the untouched scene:
+// entry snapshots every value the mode touches, and turning off restores
+// them exactly — step-owned values (light intensities, bg/fog, exposure,
+// vignette) by re-running applyStep, so a step/seed/zone change made
+// while diorama is on is honoured on the way out, everything else from
+// the snapshot. The grade hook at the end of applyStep re-applies the
+// grade after step/seed changes, so the look rides on top of any step.
+const DIO_FOV = 24; // ~85mm full-frame vertical FOV (48deg default ~ 35mm)
+let dioramaMode = 'off'; // off -> day -> night -> off
+let dioSnap = null;
+const dioBtn = document.getElementById('dioramaToggle');
+
+// Warm glow sprite texture (lantern halo/core + fireflies), additive so
+// it blooms against the dark; fog:false so lanterns shine through mist.
+function dioGlowTexture() {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  grad.addColorStop(0, 'rgba(255,255,255,1)');
+  grad.addColorStop(0.25, 'rgba(255,240,214,0.55)');
+  grad.addColorStop(0.6, 'rgba(255,214,150,0.16)');
+  grad.addColorStop(1, 'rgba(255,200,120,0)');
+  g.fillStyle = grad; g.fillRect(0, 0, 128, 128);
+  return new THREE.CanvasTexture(c);
+}
+const dioTex = dioGlowTexture();
+// Three material phases so lanterns flicker out of sync.
+const dioHaloMats = [0, 1, 2].map(() => new THREE.SpriteMaterial({
+  map: dioTex, color: 0xff9a3c, transparent: true, opacity: 0.5,
+  blending: THREE.AdditiveBlending, depthWrite: false, fog: false }));
+const dioCoreMats = [0, 1, 2].map(() => new THREE.SpriteMaterial({
+  map: dioTex, color: 0xffe6b8, transparent: true, opacity: 0.95,
+  blending: THREE.AdditiveBlending, depthWrite: false, fog: false }));
+const dioSprites = [];
+function addLantern(parent, i, x, y, z, haloScale) {
+  const halo = new THREE.Sprite(dioHaloMats[i % 3]);
+  halo.position.set(x, y, z); halo.scale.setScalar(haloScale);
+  const core = new THREE.Sprite(dioCoreMats[i % 3]);
+  core.position.set(x, y, z); core.scale.setScalar(haloScale * 0.2);
+  halo.visible = core.visible = false; // night only
+  parent.add(halo); parent.add(core);
+  dioSprites.push(halo, core);
+}
+// Lantern at every plant base (child of the specimen mesh, so zone
+// filtering hides it too and seed re-growth keeps it) ...
+meshes.forEach((m, i) => addLantern(m, i, 0, 0.8, 1.15, 2.6 + ((i * 37) % 10) / 10 * 0.9));
+// ... and a smaller glow riding every animal (locomotion moves the group).
+wildlife.forEach((g, i) => addLantern(g, i + 1, 0, 0.45, 0, 1.7 / g.scale.x));
+// Fireflies drifting over the whole plot.
+const dioFireflies = (() => {
+  const rng = mulberry(20261230), n = 140, pts = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    pts[i * 3] = (rng() - 0.5) * 46;
+    pts[i * 3 + 1] = 0.4 + rng() * 6.5;
+    pts[i * 3 + 2] = -15 + rng() * 31;
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pts, 3));
+  const pts3 = new THREE.Points(geo, new THREE.PointsMaterial({
+    map: dioTex, color: 0xffc37a, size: 0.32, transparent: true, opacity: 0.85,
+    blending: THREE.AdditiveBlending, depthWrite: false, fog: false }));
+  pts3.visible = false; scene.add(pts3);
+  return pts3;
+})();
+// A few warm point lights so lantern glow actually lands on ground/plants.
+const dioLights = [[-12, 2.2, -6], [0, 2.2, 2], [10, 2.2, 8], [-16, 2.2, 10]].map(([x, y, z]) => {
+  const l = new THREE.PointLight(0xffa050, 26, 19, 1.8);
+  l.position.set(x, y, z); l.visible = false; scene.add(l);
+  return l;
+});
+
+function applyDioramaGrade() {
+  if (dioramaMode === 'off' || !dioSnap) return;
+  const night = dioramaMode === 'night';
+  // Step fog density, scaled by 1/factor so mist at the subject plane is
+  // unchanged by the longer lens (camera is factor x farther away).
+  const baseDensity = currentStep >= 4 ? 0.0145 : 0.011; // mirrors applyStep
+  if (night) {
+    hemi.color.set(0x2a3d5c); hemi.groundColor.set(0x0a120c); hemi.intensity = 0.32;
+    dirLight.color.set(0x9db8e8); dirLight.intensity = 0.35; // moonlight
+    scene.background = new THREE.Color(0x04070a);
+    scene.fog.color.set(0x04070a); scene.fog.density = 0.009; // black mist
+    renderer.toneMappingExposure = 1.18;
+    sky.material.uniforms.uPastel.value = 0;
+    sky.material.uniforms.uNight.value = 1;
+    mistGroup.children.forEach((m, i) => {
+      m.material.color.set(0x10181f); m.material.opacity = dioSnap.mist[i].opacity * 0.9;
+    });
+    pollen.material.color.set(0xffc37a); pollen.material.opacity = 0.8;
+  } else { // day: soft pastel — lifted ambient, gentler sun, pale mist
+    hemi.color.set(0xeaf4ee); hemi.groundColor.set(0x8aa37c); hemi.intensity = 1.88;
+    dirLight.color.set(0xfff0d4); dirLight.intensity = 1.0;
+    scene.background = new THREE.Color(0xdcebe0);
+    scene.fog.color.set(0xdcebe0); scene.fog.density = baseDensity / dioSnap.factor;
+    renderer.toneMappingExposure = 1.04;
+    sky.material.uniforms.uPastel.value = 1;
+    sky.material.uniforms.uNight.value = 0;
+    mistGroup.children.forEach((m, i) => {
+      m.material.color.set(0xf2f6ee); m.material.opacity = dioSnap.mist[i].opacity;
+    });
+    pollen.material.color.copy(dioSnap.pollenColor);
+    pollen.material.opacity = dioSnap.pollenOpacity;
+  }
+  dioSprites.forEach((sp) => { sp.visible = night; });
+  dioLights.forEach((l) => { l.visible = night; });
+  dioFireflies.visible = night;
+  document.body.classList.add('diorama');
+  document.body.classList.toggle('diorama-night', night);
+}
+globalThis.__dioramaGrade = applyDioramaGrade;
+
+function setDiorama(next) {
+  if (next === dioramaMode) return;
+  if (dioramaMode === 'off') { // snapshot the exact pre-diorama state
+    const factor = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) /
+      Math.tan(THREE.MathUtils.degToRad(DIO_FOV / 2)); // ~2.09 from 48deg
+    dioSnap = {
+      factor, fov: camera.fov,
+      camPos: camera.position.clone(), target: controls.target.clone(),
+      dioCamPos: camera.position.clone().sub(controls.target)
+        .multiplyScalar(factor).add(controls.target),
+      hemiColor: hemi.color.clone(), hemiGround: hemi.groundColor.clone(),
+      dirColor: dirLight.color.clone(),
+      uPastel: sky.material.uniforms.uPastel.value,
+      uNight: sky.material.uniforms.uNight.value,
+      mist: mistGroup.children.map((m) => ({
+        color: m.material.color.clone(), opacity: m.material.opacity })),
+      pollenColor: pollen.material.color.clone(),
+      pollenOpacity: pollen.material.opacity,
+    };
+    camera.position.copy(dioSnap.dioCamPos); // same framing, long lens
+    if (isTransitioning)
+      desiredCamPos.sub(desiredTarget).multiplyScalar(factor).add(desiredTarget);
+    camera.fov = DIO_FOV; camera.updateProjectionMatrix();
+  }
+  dioramaMode = next;
+  if (next === 'off') {
+    // Camera back: exact snapshot if untouched, else scale the user's
+    // current orbit/zoom back by the same factor (angle preserved).
+    if (camera.position.distanceTo(dioSnap.dioCamPos) < 1e-9 &&
+        controls.target.equals(dioSnap.target))
+      camera.position.copy(dioSnap.camPos);
+    else
+      camera.position.sub(controls.target).divideScalar(dioSnap.factor).add(controls.target);
+    if (isTransitioning)
+      desiredCamPos.sub(desiredTarget).divideScalar(dioSnap.factor).add(desiredTarget);
+    camera.fov = dioSnap.fov; camera.updateProjectionMatrix();
+    hemi.color.copy(dioSnap.hemiColor);
+    hemi.groundColor.copy(dioSnap.hemiGround);
+    dirLight.color.copy(dioSnap.dirColor);
+    sky.material.uniforms.uPastel.value = dioSnap.uPastel;
+    sky.material.uniforms.uNight.value = dioSnap.uNight;
+    mistGroup.children.forEach((m, i) => {
+      m.material.color.copy(dioSnap.mist[i].color);
+      m.material.opacity = dioSnap.mist[i].opacity;
+    });
+    pollen.material.color.copy(dioSnap.pollenColor);
+    pollen.material.opacity = dioSnap.pollenOpacity;
+    dioSprites.forEach((sp) => { sp.visible = false; });
+    dioLights.forEach((l) => { l.visible = false; });
+    dioFireflies.visible = false;
+    document.body.classList.remove('diorama', 'diorama-night');
+    dioSnap = null;
+    applyStep(currentStep); // exact step-owned intensities/bg/fog/exposure/vignette
+  } else {
+    applyDioramaGrade();
+  }
+  dioBtn.textContent = `☰ Diorama: ${dioramaMode}`;
+  dioBtn.classList.toggle('active', dioramaMode !== 'off');
+  dioBtn.setAttribute('aria-pressed', String(dioramaMode !== 'off'));
+  const url = new URL(location.href);
+  if (dioramaMode === 'off') url.searchParams.delete('diorama');
+  else url.searchParams.set('diorama', dioramaMode);
+  history.replaceState(null, '', url);
+}
+dioBtn.addEventListener('click', () =>
+  setDiorama(dioramaMode === 'off' ? 'day' : dioramaMode === 'day' ? 'night' : 'off'));
+const dioParam = new URLSearchParams(location.search).get('diorama');
+if (dioParam === 'day' || dioParam === 'night') setDiorama(dioParam);
+
+function updateDiorama(t) {
+  if (dioramaMode !== 'night') return;
+  for (let i = 0; i < 3; i++) { // lantern flicker, three phases
+    const f = 0.86 + 0.10 * Math.sin(t * 7.3 + i * 2.1) + 0.04 * Math.sin(t * 17.7 + i * 5.3);
+    dioHaloMats[i].opacity = 0.5 * f;
+    dioCoreMats[i].opacity = 0.95 * f;
+  }
+  dioLights.forEach((l, i) => { l.intensity = 26 * (0.9 + 0.1 * Math.sin(t * 6.1 + i * 1.7)); });
+  dioFireflies.position.set(Math.sin(t * 0.11) * 1.8, Math.sin(t * 0.37) * 0.35, Math.cos(t * 0.09) * 1.2);
+  dioFireflies.material.opacity = 0.65 + 0.3 * Math.sin(t * 1.9);
+}
+globalThis.__diorama = {
+  get mode() { return dioramaMode; }, set: setDiorama,
+  state: () => ({
+    mode: dioramaMode, step: currentStep, seed: currentSeed,
+    fov: camera.fov, camPos: camera.position.toArray(), target: controls.target.toArray(),
+    hemiColor: hemi.color.getHex(), hemiGround: hemi.groundColor.getHex(), hemiI: hemi.intensity,
+    dirColor: dirLight.color.getHex(), dirI: dirLight.intensity,
+    bg: scene.background.getHex(), fogColor: scene.fog.color.getHex(),
+    fogDensity: scene.fog.density, exposure: renderer.toneMappingExposure,
+    toneMapping: renderer.toneMapping,
+    uPastel: sky.material.uniforms.uPastel.value, uNight: sky.material.uniforms.uNight.value,
+    mistColor: mistGroup.children[0].material.color.getHex(),
+    mistOpacity: mistGroup.children[0].material.opacity,
+    pollenColor: pollen.material.color.getHex(), pollenOpacity: pollen.material.opacity,
+    vignette: document.getElementById('vignette').style.opacity,
+    bodyClass: document.body.className,
+    lanternsVisible: dioSprites.filter((sp) => sp.visible).length,
+    lightsVisible: dioLights.filter((l) => l.visible).length,
+    firefliesVisible: dioFireflies.visible,
+    btn: dioBtn.textContent,
+  }),
+};
+
 window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
@@ -2401,6 +2642,7 @@ function animate() {
   if (pollen.visible) { pollen.position.x = Math.sin(windTime.value * 0.14) * 1.6; pollen.position.y = Math.sin(windTime.value * 0.4) * 0.25; }
   if (mistGroup.visible) mistGroup.children.forEach((m, i) => { m.position.x = Math.sin(windTime.value * 0.07 + i * 1.7) * 2.2; });
   updateWildlife(windTime.value);
+  updateDiorama(windTime.value); // lantern flicker / firefly drift (night only)
   controls.update();
   updateHover(performance.now());
   // Half-rate shadow map: casters are mostly static plants (sway is
@@ -2478,7 +2720,7 @@ animate();
 }
  body:not(.ui-open) #hud .controls,body:not(.ui-open) #hud h1{display:none!important}
  body:not(.ui-open) #menuPanel,body:not(.ui-open) #cardsPanel,body:not(.ui-open) #guideInfo,body:not(.ui-open) #deliveryChip{display:none!important}
-@media (min-width:701px){#menuBtn{display:none}}
+/* menuBtn stays visible on desktop too: hud controls (zones/seed/diorama) live behind it at every width */
 </style>
 <button id="menuBtn" aria-label="Toggle options" aria-expanded="false">☰</button>
 <script>document.getElementById('menuBtn').onclick=function(){var o=document.body.classList.toggle('ui-open');this.setAttribute('aria-expanded',o);this.textContent=o?'✕':'☰'};</script>
